@@ -1,4 +1,4 @@
-# Nesine Pro Quant v24.0 — 7/24 Otonom GitHub Cloud Brain & Playbook 04
+# Nesine Pro Quant v25.0 — 7/24 Otonom GitHub Cloud Brain & Apex-90 Seçici Sinyal Motoru
 
 Bu paket bilgisayar veya telefon açık olmasa bile GitHub Actions üzerinde **her 30 dakikada bir** çalışır:
 
