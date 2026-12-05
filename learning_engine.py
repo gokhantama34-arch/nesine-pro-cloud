@@ -2134,6 +2134,12 @@ def bulk_record_bulletin_simulations(records: list) -> int:
         ev_flg = str(rec.get("ev_flag") or "")
         hz_con = str(rec.get("horizon_consensus") or "")
         conf_b = str(rec.get("confidence_band") or "")
+        sig_tier = str(rec.get("signal_tier") or "")
+        sig_mkt = str(rec.get("signal_market") or "")
+        sig_prob = float(rec.get("signal_prob_pct") or 0.0)
+        sig_rsn = str(rec.get("signal_reason") or "")
+        knn_s = json.dumps(rec.get("knn_analog") or {}, ensure_ascii=False) if rec.get("knn_analog") else ""
+        mcse_v = float(rec.get("mcse_pct") or 0.0)
         mc_h = float(rec.get("mc_home_pct") or 40.0)
         mc_d = float(rec.get("mc_draw_pct") or 28.0)
         mc_a = float(rec.get("mc_away_pct") or 32.0)
@@ -2152,6 +2158,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
             to_update.append((
                 brid_s, league_s, h_xg, a_xg, feat_s, top5_s,
                 cond_s, tail_s, ref_pen, ref_card, ev_flg, hz_con, conf_b,
+                sig_tier, sig_mkt, sig_prob, sig_rsn, knn_s, mcse_v,
                 mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
                 verd_s, side_s, elite_i, apred_s, apred_s, aodds_f, aodds_f,
                 mkey,
@@ -2165,6 +2172,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
             mkey, brid_s, home, away, league_s, dt,
             h_xg, a_xg, feat_s, top5_s,
             cond_s, tail_s, ref_pen, ref_card, ev_flg, hz_con, conf_b,
+            sig_tier, sig_mkt, sig_prob, sig_rsn, knn_s, mcse_v,
             mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
             verd_s, side_s, "FULL_BULLETIN", elite_i, apred_s, aodds_f,
         ))
@@ -2180,10 +2188,11 @@ def bulk_record_bulletin_simulations(records: list) -> int:
              sim_home_xg, sim_away_xg, featured_score, top_5_scores_json,
              cond_win_scores_json, tail_probs_json, referee_penalty_rate, referee_card_median,
              ev_flag, horizon_consensus, confidence_band,
+             signal_tier, signal_market, signal_prob_pct, signal_reason, knn_analog_json, mcse_pct,
              mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct, mc_under35_pct, mc_btts_pct,
              mc_over15_pct, mc_ht05_pct,
              sim_verdict, predicted_side, source_type, is_elite, analysis_pred, analysis_odds, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
     if to_update:
         c.executemany("""UPDATE simulation_logs
             SET brid = COALESCE(NULLIF(?, ''), brid),
@@ -2199,6 +2208,12 @@ def bulk_record_bulletin_simulations(records: list) -> int:
                 ev_flag = ?,
                 horizon_consensus = ?,
                 confidence_band = ?,
+                signal_tier = ?,
+                signal_market = ?,
+                signal_prob_pct = ?,
+                signal_reason = ?,
+                knn_analog_json = ?,
+                mcse_pct = ?,
                 mc_home_pct = ?,
                 mc_draw_pct = ?,
                 mc_away_pct = ?,
@@ -3649,6 +3664,380 @@ def optimize_simulation_hyperparameters(conn):
         pass
 
 
+_KNN_CACHE = {"ts": 0.0, "data": None}
+_ADEMP_CACHE = {"ts": 0.0, "data": None}
+
+
+def _get_knn_analog_index(force: bool = False):
+    now = time.time()
+    if not force and _KNN_CACHE["data"] is not None and (now - _KNN_CACHE["ts"] < 600.0):
+        return _KNN_CACHE["data"]
+    conn = get_conn()
+    rows = conn.execute("""
+        SELECT mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct,
+               sim_home_xg, sim_away_xg, actual_score
+        FROM simulation_logs
+        WHERE status='VERIFIED' AND actual_score LIKE '%-%'
+    """).fetchall()
+    conn.close()
+
+    feats, hgs, ags, tots, scores = [], [], [], [], []
+    for r in rows:
+        try:
+            hg, ag = [int(x.strip()) for x in str(r["actual_score"]).split("-")[:2]]
+        except Exception:
+            continue
+        feats.append([
+            float(r["mc_home_pct"] or 40.0),
+            float(r["mc_draw_pct"] or 28.0),
+            float(r["mc_away_pct"] or 32.0),
+            float(r["mc_over25_pct"] or 50.0),
+            float(r["sim_home_xg"] or 1.35) * 30.0,
+            float(r["sim_away_xg"] or 1.05) * 30.0,
+        ])
+        hgs.append(hg)
+        ags.append(ag)
+        tots.append(hg + ag)
+        scores.append(f"{hg}-{ag}")
+
+    idx_obj = {"n": len(scores), "scores": scores, "hg": hgs, "ag": ags, "tot": tots, "feats": feats, "mat": None}
+    try:
+        import numpy as np
+        if feats:
+            idx_obj["mat"] = np.array(feats, dtype=np.float32)
+            idx_obj["hg_arr"] = np.array(hgs, dtype=np.int16)
+            idx_obj["ag_arr"] = np.array(ags, dtype=np.int16)
+            idx_obj["tot_arr"] = np.array(tots, dtype=np.int16)
+    except Exception:
+        pass
+    _KNN_CACHE["ts"] = now
+    _KNN_CACHE["data"] = idx_obj
+    return idx_obj
+
+
+def query_similar_matches_knn(
+    p1: float,
+    px: float,
+    p2: float,
+    o25: float,
+    lam_h: float,
+    lam_a: float,
+    k: int = 60,
+) -> dict:
+    """
+    v25.0 TipsPro / SporDB Oran-Matik KNN Benzer Maçlar:
+    Doğrulanmış simülasyon havuzundan (2.658+ maç) mevcut maçın 1X2 / 2.5Ü / xG vektörüne
+    en yakın `k` geçmiş maçı çekip gerçek tarihsel skor ve pazar dağılımını döndürür.
+    """
+    idx = _get_knn_analog_index()
+    n_tot = int((idx or {}).get("n") or 0)
+    if n_tot < 20:
+        return {"sample_n": 0, "top_3_scores": []}
+
+    def _pct_v(val, default):
+        v = float(val or default)
+        return v * 100.0 if v <= 1.05 else v
+
+    q = [
+        _pct_v(p1, 40.0),
+        _pct_v(px, 28.0),
+        _pct_v(p2, 32.0),
+        _pct_v(o25, 50.0),
+        float(lam_h or 1.35) * 30.0,
+        float(lam_a or 1.05) * 30.0,
+    ]
+    k_eff = max(10, min(int(k or 60), n_tot))
+
+    mat = idx.get("mat")
+    if mat is not None:
+        import numpy as np
+        qv = np.array(q, dtype=np.float32)
+        dists = np.sqrt(((mat - qv) ** 2).sum(axis=1))
+        top_i = np.argpartition(dists, k_eff - 1)[:k_eff] if k_eff < n_tot else np.arange(n_tot)
+        top_i = top_i[np.argsort(dists[top_i])]
+        sub_hg = idx["hg_arr"][top_i]
+        sub_ag = idx["ag_arr"][top_i]
+        sub_tot = idx["tot_arr"][top_i]
+        avg_d = float(dists[top_i].mean())
+        sub_scores = [idx["scores"][int(i)] for i in top_i]
+        hw_p = round(float((sub_hg > sub_ag).mean()) * 100.0, 1)
+        dr_p = round(float((sub_hg == sub_ag).mean()) * 100.0, 1)
+        aw_p = round(float((sub_hg < sub_ag).mean()) * 100.0, 1)
+        dc1x_p = round(float((sub_hg >= sub_ag).mean()) * 100.0, 1)
+        dcx2_p = round(float((sub_ag >= sub_hg).mean()) * 100.0, 1)
+        o15_p = round(float((sub_tot >= 2).mean()) * 100.0, 1)
+        o25_p = round(float((sub_tot >= 3).mean()) * 100.0, 1)
+        u35_p = round(float((sub_tot <= 3).mean()) * 100.0, 1)
+        kg_p = round(float(((sub_hg >= 1) & (sub_ag >= 1)).mean()) * 100.0, 1)
+    else:
+        pairs = []
+        for i, fv in enumerate(idx["feats"]):
+            d = math.sqrt(sum((a - b) ** 2 for a, b in zip(fv, q)))
+            pairs.append((d, i))
+        pairs.sort(key=lambda x: x[0])
+        sel = pairs[:k_eff]
+        avg_d = sum(d for d, _ in sel) / k_eff
+        sub_scores = [idx["scores"][i] for _, i in sel]
+        hgs = [idx["hg"][i] for _, i in sel]
+        ags = [idx["ag"][i] for _, i in sel]
+        tots = [idx["tot"][i] for _, i in sel]
+        hw_p = round(sum(1 for h, a in zip(hgs, ags) if h > a) / k_eff * 100.0, 1)
+        dr_p = round(sum(1 for h, a in zip(hgs, ags) if h == a) / k_eff * 100.0, 1)
+        aw_p = round(sum(1 for h, a in zip(hgs, ags) if h < a) / k_eff * 100.0, 1)
+        dc1x_p = round(sum(1 for h, a in zip(hgs, ags) if h >= a) / k_eff * 100.0, 1)
+        dcx2_p = round(sum(1 for h, a in zip(hgs, ags) if a >= h) / k_eff * 100.0, 1)
+        o15_p = round(sum(1 for t in tots if t >= 2) / k_eff * 100.0, 1)
+        o25_p = round(sum(1 for t in tots if t >= 3) / k_eff * 100.0, 1)
+        u35_p = round(sum(1 for t in tots if t <= 3) / k_eff * 100.0, 1)
+        kg_p = round(sum(1 for h, a in zip(hgs, ags) if h >= 1 and a >= 1) / k_eff * 100.0, 1)
+
+    sc_cnt = {}
+    for sc in sub_scores:
+        sc_cnt[sc] = sc_cnt.get(sc, 0) + 1
+    top3 = sorted(
+        [{"score": s, "count": cnt, "pct": round(cnt / k_eff * 100.0, 1)} for s, cnt in sc_cnt.items()],
+        key=lambda x: x["count"],
+        reverse=True,
+    )[:3]
+
+    return {
+        "sample_n": k_eff,
+        "avg_distance": round(avg_d, 2),
+        "home_win_pct": hw_p,
+        "draw_pct": dr_p,
+        "away_win_pct": aw_p,
+        "dc_1x_pct": dc1x_p,
+        "dc_x2_pct": dcx2_p,
+        "over15_pct": o15_p,
+        "over25_pct": o25_p,
+        "under35_pct": u35_p,
+        "btts_pct": kg_p,
+        "top_3_scores": top3,
+    }
+
+
+def compute_ademp_mcse_audit(conn=None, use_cache: bool = True) -> dict:
+    """
+    v25.0 Morris, White & Crowther (2019, sim.8086) ADEMP + MCSE Bilimsel Denetim
+    ve Skoor Lig Karnesi (Onaylı vs Nötr vs Yasaklı/Sinyal-Dışı Ligler).
+    """
+    now = time.time()
+    if use_cache and _ADEMP_CACHE["data"] is not None and (now - _ADEMP_CACHE["ts"] < 300.0):
+        return _ADEMP_CACHE["data"]
+
+    close_after = False
+    if conn is None:
+        conn = get_conn()
+        close_after = True
+
+    rows = conn.execute("""
+        SELECT league, sim_home_xg, sim_away_xg, actual_score, verdict_won, side_correct,
+               brier_score, rps_score, xg_mae
+        FROM simulation_logs WHERE status='VERIFIED' AND actual_score LIKE '%-%'
+    """).fetchall()
+    if close_after:
+        conn.close()
+
+    n = len(rows)
+    if n == 0:
+        return {
+            "n": 0, "verdict_acc_pct": 0.0, "verdict_mcse_pct": 0.0,
+            "ci95_coverage_pct": 0.0, "league_scorecard": {"approved": [], "neutral": [], "banned": []},
+            "league_acc_map": {},
+        }
+
+    v_hits, s_hits = 0, 0
+    err_h_sum, err_a_sum, mae_sum, br_sum, rps_sum, rps_n, cov_hits = 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
+    lg_buckets = {}
+    for r in rows:
+        try:
+            hg, ag = [int(x.strip()) for x in str(r["actual_score"]).split("-")[:2]]
+        except Exception:
+            continue
+        tot = hg + ag
+        sh = float(r["sim_home_xg"] or 1.35)
+        sa = float(r["sim_away_xg"] or 1.05)
+        lam_tot = max(0.3, sh + sa)
+        lo_g = max(0.0, lam_tot - 1.96 * math.sqrt(lam_tot))
+        hi_g = lam_tot + 1.96 * math.sqrt(lam_tot)
+        if lo_g <= tot <= hi_g:
+            cov_hits += 1
+        vw = int(r["verdict_won"] or 0)
+        sw = int(r["side_correct"] or 0)
+        v_hits += vw
+        s_hits += sw
+        err_h_sum += (hg - sh)
+        err_a_sum += (ag - sa)
+        mae_sum += float(r["xg_mae"] or (abs(hg - sh) + abs(ag - sa)) * 0.5)
+        br_sum += float(r["brier_score"] or 0.0)
+        if r["rps_score"] is not None:
+            rps_sum += float(r["rps_score"])
+            rps_n += 1
+        lg_name = str(r["league"] or "Genel Lig").strip()
+        b = lg_buckets.setdefault(lg_name, {"league": lg_name, "n": 0, "hits": 0, "err_h": 0.0, "err_a": 0.0})
+        b["n"] += 1
+        b["hits"] += vw
+        b["err_h"] += (hg - sh)
+        b["err_a"] += (ag - sa)
+
+    p_v = v_hits / n
+    p_s = s_hits / n
+    approved, neutral, banned = [], [], []
+    league_acc_map = {}
+    for lg_name, b in lg_buckets.items():
+        bn = b["n"]
+        hr = round(b["hits"] / bn * 100.0, 1)
+        mcse_b = round(math.sqrt(max(1e-4, (hr / 100.0) * (1.0 - hr / 100.0)) / bn) * 100.0, 1)
+        bias_t = round((b["err_h"] + b["err_a"]) / bn, 2)
+        league_acc_map[lg_name.lower()] = (hr, bn)
+        if bn < 8:
+            continue
+        item = {"league": lg_name, "n": bn, "hit_rate": hr, "mcse_pct": mcse_b, "goal_bias": bias_t}
+        if hr >= 68.0:
+            approved.append(item)
+        elif hr >= 58.0:
+            neutral.append(item)
+        else:
+            banned.append(item)
+
+    approved.sort(key=lambda x: (x["hit_rate"], x["n"]), reverse=True)
+    neutral.sort(key=lambda x: x["n"], reverse=True)
+    banned.sort(key=lambda x: (x["hit_rate"], -x["n"]))
+
+    res = {
+        "n": n,
+        "verdict_acc_pct": round(p_v * 100.0, 1),
+        "verdict_mcse_pct": round(math.sqrt(p_v * (1.0 - p_v) / n) * 100.0, 2),
+        "side_acc_pct": round(p_s * 100.0, 1),
+        "side_mcse_pct": round(math.sqrt(p_s * (1.0 - p_s) / n) * 100.0, 2),
+        "xg_bias_h": round(err_h_sum / n, 3),
+        "xg_bias_a": round(err_a_sum / n, 3),
+        "xg_mae": round(mae_sum / n, 3),
+        "avg_brier": round(br_sum / n, 3),
+        "avg_rps": round(rps_sum / max(1, rps_n), 3),
+        "ci95_coverage_pct": round(cov_hits / n * 100.0, 1),
+        "league_scorecard": {
+            "approved": approved[:18],
+            "neutral": neutral[:12],
+            "banned": banned[:15],
+        },
+        "league_acc_map": league_acc_map,
+    }
+    _ADEMP_CACHE["ts"] = now
+    _ADEMP_CACHE["data"] = res
+    return res
+
+
+def run_strategy_backtest(
+    min_prob: float = 88.0,
+    elite_only: bool = True,
+    exclude_cups: bool = True,
+    max_entropy: float = 0.85,
+    allowed_markets: list = None,
+    min_league_acc: float = 65.0,
+) -> dict:
+    """
+    v25.0 iTahmin Tarzı Strateji Backtest Motoru:
+    Seçilen olasılık eşiği, lig kalitesi, entropi ve kupa filtresini tüm doğrulanmış
+    simülasyon arşivi (2.658+ maç) üzerinde test edip isabet, kapsam ve MCSE döndürür.
+    """
+    from quant_engine import is_cup_competition
+    audit = compute_ademp_mcse_audit(use_cache=True)
+    lg_map = audit.get("league_acc_map") or {}
+
+    conn = get_conn()
+    rows = conn.execute("""
+        SELECT league, is_elite, actual_score,
+               mc_home_pct, mc_draw_pct, mc_away_pct,
+               mc_over15_pct, mc_over25_pct, mc_under35_pct, mc_btts_pct
+        FROM simulation_logs WHERE status='VERIFIED' AND actual_score LIKE '%-%'
+    """).fetchall()
+    conn.close()
+
+    parsed = []
+    for r in rows:
+        try:
+            hg, ag = [int(x.strip()) for x in str(r["actual_score"]).split("-")[:2]]
+        except Exception:
+            continue
+        tot = hg + ag
+        hp = float(r["mc_home_pct"] or 40.0) / 100.0
+        dp = float(r["mc_draw_pct"] or 28.0) / 100.0
+        ap = float(r["mc_away_pct"] or 32.0) / 100.0
+        ent = -sum(p * math.log2(max(1e-6, p)) for p in (hp, dp, ap)) / math.log2(3.0)
+        lg_s = str(r["league"] or "")
+        lg_hr, lg_n = lg_map.get(lg_s.lower(), (70.0, 0))
+        mkt_probs = {
+            "ÇŞ 1X": ((hp + dp) * 100.0, 1 if hg >= ag else 0),
+            "ÇŞ X2": ((ap + dp) * 100.0, 1 if ag >= hg else 0),
+            "1.5 Üst": (float(r["mc_over15_pct"] or 0.0), 1 if tot >= 2 else 0),
+            "3.5 Alt": (float(r["mc_under35_pct"] or 0.0), 1 if tot <= 3 else 0),
+            "2.5 Üst": (float(r["mc_over25_pct"] or 0.0), 1 if tot >= 3 else 0),
+            "KG Var": (float(r["mc_btts_pct"] or 0.0), 1 if (hg >= 1 and ag >= 1) else 0),
+            "MS 1": (hp * 100.0, 1 if hg > ag else 0),
+            "MS 2": (ap * 100.0, 1 if ag > hg else 0),
+        }
+        parsed.append({
+            "elite": int(r["is_elite"] or 0) == 1,
+            "cup": is_cup_competition(lg_s),
+            "ent": ent,
+            "lg_hr": float(lg_hr),
+            "lg_n": int(lg_n),
+            "mkts": mkt_probs,
+        })
+
+    n_tot = len(parsed)
+
+    def _eval_one(mp, eo, ec, me, am, mla):
+        use_m = am or ["ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt"]
+        hits, matched = 0, 0
+        by_mkt = {}
+        for item in parsed:
+            if eo and not item["elite"]:
+                continue
+            if ec and item["cup"]:
+                continue
+            if item["ent"] > float(me):
+                continue
+            if item["lg_n"] >= 8 and item["lg_hr"] < float(mla):
+                continue
+            best_m = max(
+                ((m_nm, *item["mkts"][m_nm]) for m_nm in use_m if m_nm in item["mkts"]),
+                key=lambda x: x[1],
+            )
+            if best_m[1] < float(mp):
+                continue
+            matched += 1
+            hits += best_m[2]
+            bm = by_mkt.setdefault(best_m[0], {"n": 0, "hits": 0})
+            bm["n"] += 1
+            bm["hits"] += best_m[2]
+        hr = round(hits / matched * 100.0, 1) if matched else 0.0
+        cov = round(matched / n_tot * 100.0, 1) if n_tot else 0.0
+        mcse_v = round(math.sqrt(max(1e-4, (hr / 100.0) * (1.0 - hr / 100.0)) / max(1, matched)) * 100.0, 2) if matched else 0.0
+        for mk, mv in by_mkt.items():
+            mv["hit_rate"] = round(mv["hits"] / mv["n"] * 100.0, 1) if mv["n"] else 0.0
+        return {
+            "total_corpus": n_tot,
+            "matched_n": matched,
+            "hits": hits,
+            "coverage_pct": cov,
+            "hit_rate_pct": hr,
+            "mcse_pct": mcse_v,
+            "by_market": by_mkt,
+        }
+
+    main_res = _eval_one(min_prob, elite_only, exclude_cups, max_entropy, allowed_markets, min_league_acc)
+    presets = [
+        {"name": "APEX_90_ELITE", "label": "💎 %90+ Elit Seçici (Kupa Hariç)", **_eval_one(90.0, True, True, 0.84, ["ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt"], 68.0)},
+        {"name": "APEX_88_ELITE", "label": "💎 %88+ Elit Seçici (Kupa Hariç)", **_eval_one(88.0, True, True, 0.84, ["ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt"], 65.0)},
+        {"name": "STRONG_85_NONCUP", "label": "✅ %85+ Tüm Ligler (Kupa Hariç)", **_eval_one(85.0, False, True, 0.90, ["ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt"], 60.0)},
+        {"name": "ALL_100", "label": "📡 Çekimserlik Yok (%100 Kapsam)", **_eval_one(0.0, False, False, 1.0, ["ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt"], 0.0)},
+    ]
+    main_res["presets"] = presets
+    return main_res
+
+
 def get_simulation_calibration_report():
     conn = get_conn()
     c = conn.cursor()
@@ -3752,7 +4141,8 @@ def get_simulation_calibration_report():
         status, actual_score, actual_ht_score, side_correct, verdict_won,
         ou25_correct, btts_correct, ht_correct, brier_score, rps_score,
         score_in_top5, exact_score_hit, xg_mae, calibration_note,
-        cond_win_scores_json, tail_probs_json, ev_flag, horizon_consensus, confidence_band
+        cond_win_scores_json, tail_probs_json, ev_flag, horizon_consensus, confidence_band,
+        signal_tier, signal_market, signal_prob_pct, signal_reason, mcse_pct
         FROM simulation_logs
         WHERE status IN ('VERIFIED', 'PENDING')
         ORDER BY CASE WHEN status='VERIFIED' THEN 0 ELSE 1 END, id DESC LIMIT 40""")
@@ -3818,6 +4208,16 @@ def get_simulation_calibration_report():
     except Exception:
         ml_report = {"trained": False}
 
+    ademp_audit = {}
+    strategy_presets = []
+    try:
+        ademp_raw = compute_ademp_mcse_audit(use_cache=True)
+        ademp_audit = {k: v for k, v in ademp_raw.items() if k != "league_acc_map"}
+        bt = run_strategy_backtest(min_prob=88.0, elite_only=True, exclude_cups=True)
+        strategy_presets = bt.get("presets") or []
+    except Exception:
+        pass
+
     return {
         "calibration": cal_dict,
         "full_bulletin_stats": full_bulletin_stats,
@@ -3828,6 +4228,8 @@ def get_simulation_calibration_report():
         "error_memory_summary": error_memory_summary,
         "autopsy_summary": autopsy_summary,
         "auto_cycle_status": auto_cycle_status,
+        "ademp_audit": ademp_audit,
+        "strategy_presets": strategy_presets,
         "top_pi_ratings": top_pi,
         "top_state_space_teams": top_ss,
         "top_league_calibrations": top_league_cal,
