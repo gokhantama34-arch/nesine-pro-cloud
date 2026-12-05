@@ -39,6 +39,9 @@ from learning_engine import (
     get_last_learning_status,
     sync_odds_snapshots_and_detect_drops,
     lock_prematch_prediction,
+    query_similar_matches_knn,
+    compute_ademp_mcse_audit,
+    run_strategy_backtest,
 )
 from quant_engine import (
     classify_match_tier,
@@ -47,6 +50,7 @@ from quant_engine import (
     batch_simulate_bulletin_matches,
     is_cup_competition,
     choose_calibrated_sim_verdict,
+    evaluate_selective_signal_gate,
     compute_baker_mchale_kelly,
     evaluate_value_bet_band,
     compute_quarter_kelly_stake,
@@ -758,8 +762,14 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
     max_dt = (today + datetime.timedelta(days=3)).isoformat()
 
     eligible_matches = []
+    eligible_meta = []
     specs = []
     any_ml_cal = False
+    try:
+        lg_acc_map = (compute_ademp_mcse_audit(use_cache=True) or {}).get("league_acc_map") or {}
+    except Exception:
+        lg_acc_map = {}
+
     for m in analyzed_matches:
         m_date = str(m.get("match_date") or today_iso)[:10]
         if not (today_iso <= m_date <= max_dt):
@@ -781,7 +791,15 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             blk_mkts.extend(["MS 1", "ÇŞ 1X"])
         if int((learned_b.get("error_memory_away_side") or {}).get("is_blocked") or 0) == 1:
             blk_mkts.extend(["MS 2", "ÇŞ X2"])
+        uh_b = float(((learned_b.get("home_state_space") or {}).get("uncertainty")) or 0.25)
+        ua_b = float(((learned_b.get("away_state_space") or {}).get("uncertainty")) or 0.25)
+        is_c_b = is_cup_competition(m.get("league", ""))
         eligible_matches.append(m)
+        eligible_meta.append({
+            "is_cup": is_c_b,
+            "blocked": blk_mkts,
+            "unc_avg": round((uh_b + ua_b) * 0.5, 3),
+        })
         pb04 = an.get("playbook04") or {}
         specs.append({
             "lam_h": lh,
@@ -789,14 +807,16 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             "rho": qs.get("league_rho"),
             "ht_share": qs.get("league_ht_share") or 0.440,
             "dispersion": qs.get("league_dispersion") or 16.0,
-            "is_cup": is_cup_competition(m.get("league", "")),
+            "is_cup": is_c_b,
             "blocked_markets": blk_mkts,
             "horizon_status": str(pb04.get("horizon_consensus") or ""),
             "ev_flag": str(pb04.get("ev_flag") or ""),
+            "uncertainty_h": uh_b,
+            "uncertainty_a": ua_b,
         })
 
     if not specs:
-        return {"scanned": 0, "newly_captured": 0, "elapsed_ms": 0.0}
+        return {"scanned": 0, "newly_captured": 0, "apex90_count": 0, "strong_signal_count": 0, "elapsed_ms": 0.0}
 
     global_cal = get_sim_calibration_params("GLOBAL")
     global_temp = max(0.92, min(1.20, float(global_cal.get("temperature") or 1.0)))
@@ -809,14 +829,47 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
         market_cal={} if any_ml_cal else (global_cal.get("market_cal") or {}),
     )
     records = []
-    for m, sim_o in zip(eligible_matches, sim_outputs):
+    apex90_cnt = 0
+    strong_cnt = 0
+    for m, emeta, sim_o in zip(eligible_matches, eligible_meta, sim_outputs):
         an = m.get("analysis") or {}
         pb04 = an.get("playbook04") or {}
         ref_o = an.get("referee") or {}
+        lg_str = str(m.get("league") or "")
+        lg_acc, lg_n = lg_acc_map.get(lg_str.lower(), (None, 0))
+        try:
+            knn_a = query_similar_matches_knn(
+                sim_o.get("mc_home_pct", 40.0), sim_o.get("mc_draw_pct", 28.0),
+                sim_o.get("mc_away_pct", 32.0), sim_o.get("mc_over25_pct", 50.0),
+                sim_o.get("sim_home_xg", 1.35), sim_o.get("sim_away_xg", 1.05),
+                k=60,
+            )
+        except Exception:
+            knn_a = {"sample_n": 0, "top_3_scores": []}
+        sig_o = evaluate_selective_signal_gate(
+            sim_o,
+            is_cup=emeta["is_cup"],
+            is_elite=bool(m.get("is_elite")),
+            entropy_pct=float(sim_o.get("entropy_pct") or 75.0),
+            blocked_markets=emeta["blocked"],
+            horizon_status=str(pb04.get("horizon_consensus") or ""),
+            ev_flag=str(pb04.get("ev_flag") or ""),
+            league_verified_acc=lg_acc,
+            league_verified_n=int(lg_n or 0),
+            uncertainty_avg=emeta["unc_avg"],
+            knn_analog=knn_a,
+            runs=runs_per_match,
+        )
+        if sig_o["tier"] == "APEX_90":
+            apex90_cnt += 1
+        elif sig_o["tier"] == "STRONG_SIGNAL":
+            strong_cnt += 1
+        sim_o["knn_analog"] = knn_a
+        sim_o["selective_signal"] = sig_o
         records.append({
             "home": m.get("home"),
             "away": m.get("away"),
-            "league": m.get("league"),
+            "league": lg_str,
             "brid": m.get("brid"),
             "match_date": m.get("match_date") or today_iso,
             "is_elite": bool(m.get("is_elite")),
@@ -827,6 +880,12 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             "confidence_band": str(pb04.get("confidence_band") or ""),
             "referee_penalty_rate": float(ref_o.get("avg_penalties") or 0.24),
             "referee_card_median": float(ref_o.get("avg_yellows") or 4.1),
+            "signal_tier": sig_o["tier"],
+            "signal_market": sig_o["best_market"],
+            "signal_prob_pct": sig_o["best_prob_pct"],
+            "signal_reason": sig_o["reason"],
+            "knn_analog": knn_a,
+            "mcse_pct": float(sim_o.get("mcse_pct") or sig_o.get("mcse_pct") or 0.0),
             **sim_o,
         })
 
@@ -842,6 +901,8 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
     return {
         "scanned": len(records),
         "newly_captured": newly_added,
+        "apex90_count": apex90_cnt,
+        "strong_signal_count": strong_cnt,
         "runs_per_match": runs_per_match,
         "total_virtual_matches": len(records) * runs_per_match,
         "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
@@ -1020,6 +1081,8 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
             "bulletin_count": len(all_matches),
             "simulated_count": cap_res.get("scanned", 0),
             "newly_captured": real_new_cap,
+            "apex90_count": int(cap_res.get("apex90_count") or 0),
+            "strong_signal_count": int(cap_res.get("strong_signal_count") or 0),
             "newly_verified": real_new_ver,
             "newly_learned_matches": real_new_lrn,
             "total_verified": fb.get("total_verified", 0),
@@ -1040,9 +1103,10 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
                 for x in top_lessons
             ) or "• Yeni kritik hata yok"
             tg_msg = (
-                f"🤖 *NESİNE PRO v24.0 — 30 DK OTONOM DÖNGÜ*\n"
+                f"🤖 *NESİNE PRO v25.0 — 30 DK OTONOM DÖNGÜ*\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📡 *Bülten:* {summary['simulated_count']} maç simüle (+{summary['newly_captured']} yeni)\n"
+                f"💎 *%90+ Seçici Sinyal:* {summary['apex90_count']} maç (Güçlü: {summary['strong_signal_count']})\n"
                 f"🔎 *Doğrulama:* +{summary['newly_verified']} sim • +{summary['newly_learned_matches']} arşiv maçı\n"
                 f"📊 *Genel Karne:* {summary['total_verified']} doğrulanmış • *%{summary['verdict_acc_pct']}* Karar • "
                 f"Top5 *%{summary['top5_hit_pct']}* • Tam Skor *%{summary['exact_hit_pct']}*\n"
@@ -2415,6 +2479,43 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
     }
     intel["quant_summary"]["playbook04"] = playbook04_obj
 
+    # v25.0 KNN Benzer Maçlar + Seçici %90+ Sinyal Kapısı
+    try:
+        knn_an = query_similar_matches_knn(
+            cal_1x2_pb.get("p1", 40.0), cal_1x2_pb.get("px", 28.0), cal_1x2_pb.get("p2", 32.0),
+            goal_pk_pb.get("p_true", 50.0), quant["lambda_home"], quant["lambda_away"], k=60,
+        )
+    except Exception:
+        knn_an = {"sample_n": 0, "top_3_scores": []}
+    try:
+        lg_map_an = (compute_ademp_mcse_audit(use_cache=True) or {}).get("league_acc_map") or {}
+    except Exception:
+        lg_map_an = {}
+    lg_acc_an, lg_n_an = lg_map_an.get(str(league or "").lower(), (None, 0))
+    uh_an = float(((learned.get("home_state_space") or {}).get("uncertainty")) or 0.25)
+    ua_an = float(((learned.get("away_state_space") or {}).get("uncertainty")) or 0.25)
+    cand_probs_an = {c_it["market"]: c_it["p_true"] for c_it in (quant.get("all_candidates") or []) if isinstance(c_it, dict) and c_it.get("market")}
+    cand_probs_an.setdefault("MS 1", cal_1x2_pb.get("p1", 40.0))
+    cand_probs_an.setdefault("MS X", cal_1x2_pb.get("px", 28.0))
+    cand_probs_an.setdefault("MS 2", cal_1x2_pb.get("p2", 32.0))
+    cand_probs_an.setdefault("ÇŞ 1X", round(cal_1x2_pb.get("p1", 40.0) + cal_1x2_pb.get("px", 28.0), 1))
+    cand_probs_an.setdefault("ÇŞ X2", round(cal_1x2_pb.get("p2", 32.0) + cal_1x2_pb.get("px", 28.0), 1))
+    blk_an = [c_it["market"] for c_it in (quant.get("all_candidates") or []) if isinstance(c_it, dict) and c_it.get("error_blocked")]
+    sel_sig_an = evaluate_selective_signal_gate(
+        cand_probs_an,
+        is_cup=is_cup_competition(league),
+        is_elite=bool(tier_info["coupon_eligible"]),
+        entropy_pct=float(quant.get("entropy_pct") or 75.0),
+        blocked_markets=blk_an,
+        horizon_status=hz_info_pb["status"],
+        ev_flag=ev_info_pb["flag"],
+        league_verified_acc=lg_acc_an,
+        league_verified_n=int(lg_n_an or 0),
+        uncertainty_avg=round((uh_an + ua_an) * 0.5, 3),
+        knn_analog=knn_an,
+        runs=3000,
+    )
+
     # Tekrarlı kuralları temizle
     unique_triggered = []
     for tr in triggered:
@@ -2451,6 +2552,8 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "warnings": warnings,
         "intelligence": intel,
         "playbook04": playbook04_obj,
+        "knn_analog": knn_an,
+        "selective_signal": sel_sig_an,
         "odds_drop": odds_drop_info,
         "odds_summary": {
             "o1": o1, "ox": ox, "o2": o2,
@@ -4038,6 +4141,8 @@ def simulate_match_engine(payload):
     ht_sh_val = float(qs_sim.get("league_ht_share") or 0.440)
     disp_val = float(qs_sim.get("league_dispersion") or 16.0)
     active_temp = max(0.92, min(1.20, float(cal.get("temperature") or 1.0)))
+    uh_sim = float(((learned_sim.get("home_state_space") or {}).get("uncertainty")) or 0.25)
+    ua_sim = float(((learned_sim.get("away_state_space") or {}).get("uncertainty")) or 0.25)
     sim_mc = run_vectorized_football_simulation(
         lam_h=sim_home_lambda,
         lam_a=sim_away_lambda,
@@ -4055,6 +4160,8 @@ def simulate_match_engine(payload):
         blocked_markets=blocked_sim,
         horizon_status=str((analysis.get("playbook04") or {}).get("horizon_consensus") or ""),
         ev_flag=str((analysis.get("playbook04") or {}).get("ev_flag") or ""),
+        uncertainty_h=uh_sim,
+        uncertainty_a=ua_sim,
     )
 
     top_5_scores = sim_mc["top_5_scores"]
@@ -4306,6 +4413,41 @@ def simulate_match_engine(payload):
     else:
         sim_verdict = f"{cal_v_mkt} (%{cal_v_pct} • {'Kupa Kalkanı' if is_cup_sim else 'Hata-Hafızalı Karar'})"
 
+    try:
+        knn_sim = query_similar_matches_knn(
+            mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct,
+            sim_home_lambda, sim_away_lambda, k=60,
+        )
+    except Exception:
+        knn_sim = {"sample_n": 0, "top_3_scores": []}
+    try:
+        lg_map_sim = (compute_ademp_mcse_audit(use_cache=True) or {}).get("league_acc_map") or {}
+    except Exception:
+        lg_map_sim = {}
+    lg_acc_sim, lg_n_sim = lg_map_sim.get(str(league or "").lower(), (None, 0))
+    sel_sim = evaluate_selective_signal_gate(
+        {
+            "MS 1": mc_home_pct, "MS X": mc_draw_pct, "MS 2": mc_away_pct,
+            "ÇŞ 1X": round(mc_home_pct + mc_draw_pct, 1),
+            "ÇŞ X2": round(mc_away_pct + mc_draw_pct, 1),
+            "1.5 Üst": sim_mc.get("over15_pct", 74.0),
+            "2.5 Üst": mc_over25_pct,
+            "3.5 Alt": mc_under35_pct,
+            "KG Var": mc_btts_pct,
+        },
+        is_cup=is_cup_sim,
+        is_elite=bool((qs_sim or {}).get("coupon_eligible")),
+        entropy_pct=float(sim_mc.get("entropy_pct") or 75.0),
+        blocked_markets=blocked_sim,
+        horizon_status=str(pb04_sim.get("horizon_consensus") or ""),
+        ev_flag=str(pb04_sim.get("ev_flag") or ""),
+        league_verified_acc=lg_acc_sim,
+        league_verified_n=int(lg_n_sim or 0),
+        uncertainty_avg=round((uh_sim + ua_sim) * 0.5, 3),
+        knn_analog=knn_sim,
+        runs=mc_runs,
+    )
+
     result_dict = {
         "ok": True,
         "home": home,
@@ -4348,6 +4490,8 @@ def simulate_match_engine(payload):
         "editor_consensus": ed_info,
         "error_memory_alerts": em_alerts,
         "playbook04": pb04_sim,
+        "knn_analog": knn_sim,
+        "selective_signal": sel_sim,
         "disclaimer": PLAYBOOK04_DISCLAIMER,
         "active_temperature": active_temp,
         "calibration": cal,
