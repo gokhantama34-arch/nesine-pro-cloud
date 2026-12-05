@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+match_history.db
+match_history.db-wal
+match_history.db-shm
+match_history.db.gz
+cloud_out/
+*.apk
+.env
