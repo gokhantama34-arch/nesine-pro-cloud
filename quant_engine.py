@@ -106,6 +106,197 @@ def select_aligned_featured_score(
     return feat_str, top_5
 
 
+def evaluate_value_bet_band(p_model: float, market_odd: float) -> dict:
+    """
+    Playbook 04 (#127) EV ve Edge Tabanlı Value Bet Filtresi + Üst Sınır Anomali Bayrağı:
+    - p_model: % (0-100) veya olasılık (0-1)
+    - EV < %2 -> REJECT_LOW_EV
+    - %2 <= EV <= %20 -> VALID_VALUE
+    - EV > %20 -> HIGH_RISK_ANOMALY (sakatlık/eksik veri/gecikmiş oran riski)
+    """
+    p = float(p_model or 0.0)
+    if p > 1.0:
+        p = p / 100.0
+    p = max(0.001, min(0.995, p))
+    odd = float(market_odd or 0.0)
+    if odd <= 1.01:
+        return {"ev_pct": 0.0, "edge_pct": 0.0, "flag": "NO_ODD", "is_value": False, "is_anomaly": False}
+    ev = p * odd - 1.0
+    edge = p - (1.0 / odd)
+    ev_pct = round(ev * 100.0, 2)
+    edge_pct = round(edge * 100.0, 2)
+    if ev < 0.02:
+        flag = "REJECT_LOW_EV"
+    elif ev <= 0.20:
+        flag = "VALID_VALUE"
+    else:
+        flag = "HIGH_RISK_ANOMALY"
+    return {
+        "ev_pct": ev_pct,
+        "edge_pct": edge_pct,
+        "flag": flag,
+        "is_value": (flag == "VALID_VALUE"),
+        "is_anomaly": (flag == "HIGH_RISK_ANOMALY"),
+    }
+
+
+def compute_quarter_kelly_stake(
+    p_model: float,
+    market_odd: float,
+    bankroll: float = 1000.0,
+    max_cap_pct: float = 2.5,
+) -> dict:
+    """
+    Playbook 04 (#122, #127) Çeyrek Kelly (%2,5 Sert Tavanlı) Pozisyon Boyutlandırma.
+    """
+    p = float(p_model or 0.0)
+    if p > 1.0:
+        p = p / 100.0
+    p = max(0.01, min(0.99, p))
+    odd = float(market_odd or 0.0)
+    bk = max(0.0, float(bankroll or 0.0))
+    if odd <= 1.01:
+        return {"full_kelly_pct": 0.0, "quarter_kelly_pct": 0.0, "stake_amount": 0.0, "capped": False}
+    b = odd - 1.0
+    full_k = max(0.0, (b * p - (1.0 - p)) / b) * 100.0
+    qk = full_k * 0.25
+    cap = max(0.5, float(max_cap_pct or 2.5))
+    capped = qk > cap
+    eff_pct = round(min(cap, qk), 2)
+    return {
+        "full_kelly_pct": round(full_k, 2),
+        "quarter_kelly_pct": eff_pct,
+        "stake_amount": round(bk * (eff_pct / 100.0), 2),
+        "capped": capped,
+    }
+
+
+def apply_shot_corner_cap_heuristic(
+    team_avg: float,
+    opp_conceded_avg: float,
+    league_tier: str = "MID",
+    is_home: bool = True,
+    stat_type: str = "sot",
+) -> float:
+    """
+    Playbook 04 (#130, #131) Hücum ('Yapma') vs. Savunma ('Yaptırma') + Lig Katmanı Cap Heuristiği.
+    """
+    t_avg = max(0.0, float(team_avg or 0.0))
+    o_avg = max(0.0, float(opp_conceded_avg or t_avg))
+    blended = 0.55 * t_avg + 0.45 * o_avg
+    tier = str(league_tier or "MID").upper()
+    st = str(stat_type or "sot").lower()
+    if st in ("corner", "korner"):
+        cap_map = {
+            ("TOP", True): 7.2, ("TOP", False): 5.8,
+            ("MID", True): 6.5, ("MID", False): 5.2,
+            ("BOTTOM_6", True): 5.5, ("BOTTOM_6", False): 4.5,
+        }
+        cap = cap_map.get((tier, bool(is_home)), 6.0)
+    else:
+        cap_map = {
+            ("TOP", True): 5.5, ("TOP", False): 4.5,
+            ("MID", True): 4.8, ("MID", False): 3.8,
+            ("BOTTOM_6", True): 4.0, ("BOTTOM_6", False): 3.4,
+        }
+        cap = cap_map.get((tier, bool(is_home)), 4.5)
+    return round(min(cap, blended), 2)
+
+
+def compute_horizon_consensus(
+    long_probs: dict,
+    short_probs: dict,
+    min_conf: float = 0.65,
+    goal_min_conf: float = 0.70,
+) -> dict:
+    """
+    Playbook 04 (#121, #130, #131) Çift Zaman Ufuklu Model Mutabakatı & Renk Kodlu Güven Bandı:
+    - Uzun ufuk (tarihsel/H2H/piyasa) vs Kısa ufuk (son 5 maç/momentum) yön karşılaştırması.
+    - Güven < %65 (gol yan pazarlarında <%70) veya yön çelişkisinde 'PASS_CONFLICT' döndürür.
+    """
+    def _norm_p(d, k, default=0.33):
+        v = float((d or {}).get(k, default) or default)
+        return v / 100.0 if v > 1.0 else v
+
+    l1, lx, l2 = _norm_p(long_probs, "1"), _norm_p(long_probs, "X", 0.28), _norm_p(long_probs, "2")
+    s1, sx, s2 = _norm_p(short_probs, "1"), _norm_p(short_probs, "X", 0.28), _norm_p(short_probs, "2")
+    lo25, so25 = _norm_p(long_probs, "o25", 0.50), _norm_p(short_probs, "o25", 0.50)
+
+    long_side = max(("1", l1), ("X", lx), ("2", l2), key=lambda x: x[1])[0]
+    short_side = max(("1", s1), ("X", sx), ("2", s2), key=lambda x: x[1])[0]
+    side_aligned = (long_side == short_side)
+    goal_aligned = ((lo25 >= 0.50) == (so25 >= 0.50))
+
+    avg_best = max(
+        ("1", (l1 + s1) * 0.5),
+        ("X", (lx + sx) * 0.5),
+        ("2", (l2 + s2) * 0.5),
+        ("ÇŞ 1X", ((l1 + lx) + (s1 + sx)) * 0.5),
+        ("ÇŞ X2", ((l2 + lx) + (s2 + sx)) * 0.5),
+        key=lambda x: x[1],
+    )
+    best_side_prob_pct = round(avg_best[1] * 100.0, 1)
+    avg_o25 = (lo25 + so25) * 0.5
+    goal_best_pct = round(max(avg_o25, 1.0 - avg_o25) * 100.0, 1)
+
+    if best_side_prob_pct >= 65.0:
+        band = "GREEN"
+    elif best_side_prob_pct >= 45.0:
+        band = "YELLOW"
+    else:
+        band = "RED"
+
+    if (not side_aligned) or (best_side_prob_pct < min_conf * 100.0 and goal_best_pct < goal_min_conf * 100.0):
+        status = "PASS_CONFLICT"
+    elif side_aligned and goal_aligned and band == "GREEN":
+        status = "ALIGNED_STRONG"
+    else:
+        status = "ALIGNED_MODERATE"
+
+    return {
+        "status": status,
+        "side_aligned": side_aligned,
+        "goal_aligned": goal_aligned,
+        "long_side": long_side,
+        "short_side": short_side,
+        "best_side": avg_best[0],
+        "best_side_prob_pct": best_side_prob_pct,
+        "goal_best_pct": goal_best_pct,
+        "confidence_band": band,
+    }
+
+
+def _extract_cond_win_scores(score_weight_pairs: list) -> dict:
+    """Koşullu galibiyet skorlarını (Ev kazanırsa en olası 3 / Dep kazanırsa en olası 3) çıkarır (#133)."""
+    home_pairs, away_pairs = [], []
+    h_sum, a_sum = 0.0, 0.0
+    for sc, wv in score_weight_pairs:
+        if wv <= 0 or "-" not in str(sc):
+            continue
+        try:
+            hg, ag = [int(x) for x in str(sc).split("-")[:2]]
+        except Exception:
+            continue
+        if hg > ag:
+            home_pairs.append((sc, float(wv)))
+            h_sum += float(wv)
+        elif ag > hg:
+            away_pairs.append((sc, float(wv)))
+            a_sum += float(wv)
+    home_pairs.sort(key=lambda x: x[1], reverse=True)
+    away_pairs.sort(key=lambda x: x[1], reverse=True)
+    return {
+        "home_win": [
+            {"score": s, "pct": round(v / max(1e-9, h_sum) * 100.0, 1)}
+            for s, v in home_pairs[:3]
+        ],
+        "away_win": [
+            {"score": s, "pct": round(v / max(1e-9, a_sum) * 100.0, 1)}
+            for s, v in away_pairs[:3]
+        ],
+    }
+
+
 def choose_calibrated_sim_verdict(
     h_p: float,
     d_p: float,
@@ -118,16 +309,19 @@ def choose_calibrated_sim_verdict(
     lam_a: float,
     blocked_markets=None,
     is_cup: bool = False,
+    horizon_status: str = "",
+    ev_flag: str = "",
 ) -> tuple:
     """
-    v23.0 Hata-Hafızalı ve Kupa-Frenli Simülasyon Karar Seçici:
+    v24.0 Hata-Hafızalı, Kupa-Frenli & Çift-Ufuk/Anomali Korumalı Simülasyon Karar Seçici:
     1) error_memory_stats tarafından kilitlenmiş pazarları ASLA seçmez.
-    2) Kupalarda ve MS 2 deplasman favorilerinde yüksek eşik ister (%74-%76).
-    3) Deplasman güçlüken körlemesine 'ÇŞ 1X' demez; en yüksek gerçek olasılıklı açık pazarı seçer.
+    2) Kupalarda, MS 2 deplasman favorilerinde, ufuk çelişkisnde (PASS_CONFLICT) ve
+       EV > %20 anomalide daha yüksek eşik ister; tek tarafa zorlamak yerine güvenli pazara iner.
     """
     blk = set(blocked_markets or ())
-    ms1_thr = 74.0 if is_cup else 68.0
-    ms2_thr = 76.0 if is_cup else 73.0
+    extra_tight = 5.0 if (horizon_status == "PASS_CONFLICT" or ev_flag == "HIGH_RISK_ANOMALY") else 0.0
+    ms1_thr = (74.0 if is_cup else 68.0) + extra_tight
+    ms2_thr = (76.0 if is_cup else 73.0) + extra_tight
 
     ordered_checks = [
         ("MS 1", float(h_p), float(h_p) >= ms1_thr),
@@ -1883,6 +2077,8 @@ def run_vectorized_football_simulation(
     market_cal: dict = None,
     is_cup: bool = False,
     blocked_markets: list = None,
+    horizon_status: str = "",
+    ev_flag: str = "",
 ) -> dict:
     """
     v23.0 Apex-Quant 6-Bloklu Dixon & Robinson (1998) Interacting Birth-Process Simülatörü:
@@ -1913,6 +2109,8 @@ def run_vectorized_football_simulation(
     no_goal_pct = 0.0
     entropy_pct = 50.0
     conviction_pct = 50.0
+    cond_win_scores = {"home_win": [], "away_win": []}
+    tail_probs = {"margin_3plus_pct": 0.0, "total_5plus_pct": 0.0, "draw_0_0_pct": 0.0}
 
     try:
         import numpy as np
@@ -2061,6 +2259,10 @@ def run_vectorized_football_simulation(
             for idx in top_ft_idx if ft_bins[idx] > 0
         ]
         top_5_scores = raw_top_scores[:5]
+        cond_win_scores = _extract_cond_win_scores([
+            (f"{int(idx // 10)}-{int(idx % 10)}", float(ft_bins[idx]))
+            for idx in range(100) if ft_bins[idx] > 0
+        ])
 
         ht_code = np.minimum(ht_h, 6) * 10 + np.minimum(ht_a, 6)
         ht_bins = np.bincount(ht_code, weights=w, minlength=70)
@@ -2082,6 +2284,11 @@ def run_vectorized_football_simulation(
         kg_v = (ft_h >= 1) & (ft_a >= 1)
         kg_y = ~kg_v
         gd_ft = ft_h - ft_a
+        tail_probs = {
+            "margin_3plus_pct": wpct(np.abs(gd_ft) >= 3),
+            "total_5plus_pct": wpct(ft_tot >= 5),
+            "draw_0_0_pct": wpct(ft_tot == 0),
+        }
 
         # 4) Dirichlet / Vektör-Sıcaklık + PAVA Isotonic 1X2 Kalibrasyonu
         p1_raw = float(w[ms1].sum()) / w_sum
@@ -2194,8 +2401,9 @@ def run_vectorized_football_simulation(
         sim_verdict_mkt, sim_verdict_pct = choose_calibrated_sim_verdict(
             p1_cal, px_cal, p2_cal, o15_cal, o25_cal, wpct(ft_tot <= 3), kg_cal,
             lam_h, lam_a, blocked_markets=blocked_markets, is_cup=is_cup,
+            horizon_status=horizon_status, ev_flag=ev_flag,
         )
-        engine_mode = f"Apex-Quant v23.0: 6-Blok Dixon-Robinson + Hawkes + Hata-Hafızalı ({n:,} Simülasyon)"
+        engine_mode = f"Apex-Quant v24.0: 6-Blok Dixon-Robinson + Hawkes + Playbook04 ({n:,} Simülasyon)"
     except Exception:
         # NumPy yoksa saf Python Dixon-Coles analitik + hızlı yedek
         dc = dixon_coles_probabilities(lam_h, lam_a, rho=rho, ht_share=ht_share)
@@ -2205,11 +2413,20 @@ def run_vectorized_football_simulation(
             probs.get("MS 1", 40.0), probs.get("MS X", 28.0), probs.get("MS 2", 32.0),
             probs.get("2.5 Üst", 50.0), lam_h, lam_a,
         )
+        cond_win_scores = _extract_cond_win_scores([
+            (s.get("score", ""), float(s.get("pct") or 0.0)) for s in dc.get("top_scores", [])
+        ])
+        tail_probs = {
+            "margin_3plus_pct": round(float(probs.get("3+ Fark", 0.0) or 0.0), 1),
+            "total_5plus_pct": round(float(probs.get("4.5 Üst", 0.0) or max(0.0, 100.0 - float(probs.get("4.5 Alt", 92.0)))), 1),
+            "draw_0_0_pct": round(next((float(s.get("pct") or 0.0) for s in dc.get("top_scores", []) if s.get("score") == "0-0"), 6.0), 1),
+        }
         sim_verdict_mkt, sim_verdict_pct = choose_calibrated_sim_verdict(
             probs.get("MS 1", 40.0), probs.get("MS X", 28.0), probs.get("MS 2", 32.0),
             probs.get("1.5 Üst", 74.0), probs.get("2.5 Üst", 50.0), probs.get("3.5 Alt", 70.0),
             probs.get("KG Var", 50.0), lam_h, lam_a,
             blocked_markets=blocked_markets, is_cup=is_cup,
+            horizon_status=horizon_status, ev_flag=ev_flag,
         )
         top_3_ht_scores = [{"score": "0-0", "pct": 33.0}, {"score": "1-0", "pct": 25.0}, {"score": "0-1", "pct": 18.0}]
         engine_mode = "Analitik Dixon-Coles Matrisi"
@@ -2343,6 +2560,8 @@ def run_vectorized_football_simulation(
         "sim_verdict_pct": sim_verdict_pct,
         "top_5_scores": top_5_scores,
         "top_3_ht_scores": top_3_ht_scores,
+        "cond_win_scores": cond_win_scores,
+        "tail_probs": tail_probs,
         "market_categories": market_categories,
         "market_highlights": {
             "highest_prob": viable_safe[0] if viable_safe else (core_items[0] if core_items else None),
@@ -2515,6 +2734,9 @@ def batch_simulate_bulletin_matches(
         p_kg_o25 = np.round((w * (kg_m & (ft_tot >= 3))).sum(axis=1) / w_sum * 100.0, 1)
         p_ms1_u35 = np.round((w * (ms1_m & (ft_tot <= 3))).sum(axis=1) / w_sum * 100.0, 1)
         p_ms2_u35 = np.round((w * (ms2_m & (ft_tot <= 3))).sum(axis=1) / w_sum * 100.0, 1)
+        p_margin3 = np.round((w * (np.abs(ft_h - ft_a) >= 3)).sum(axis=1) / w_sum * 100.0, 1)
+        p_tot5 = np.round((w * (ft_tot >= 5)).sum(axis=1) / w_sum * 100.0, 1)
+        p_draw00 = np.round((w * (ft_tot == 0)).sum(axis=1) / w_sum * 100.0, 1)
 
         ft_codes = np.minimum(ft_h, 8) * 9 + np.minimum(ft_a, 8)
 
@@ -2573,11 +2795,22 @@ def batch_simulate_bulletin_matches(
             feat_score_i, top5 = select_aligned_featured_score(
                 raw_top, h_p, d_p, a_p, o25_p, float(lh[i, 0]), float(la[i, 0])
             )
+            cond_win_i = _extract_cond_win_scores([
+                (f"{int(idx // 9)}-{int(idx % 9)}", float(bins[idx]))
+                for idx in range(81) if bins[idx] > 0
+            ])
+            tail_i = {
+                "margin_3plus_pct": float(p_margin3[i]),
+                "total_5plus_pct": float(p_tot5[i]),
+                "draw_0_0_pct": float(p_draw00[i]),
+            }
             verdict, v_pct = choose_calibrated_sim_verdict(
                 h_p, d_p, a_p, o15_p, o25_p, u35_p, kg_p,
                 float(lh[i, 0]), float(la[i, 0]),
                 blocked_markets=match_specs[i].get("blocked_markets"),
                 is_cup=bool(match_specs[i].get("is_cup")),
+                horizon_status=str(match_specs[i].get("horizon_status") or ""),
+                ev_flag=str(match_specs[i].get("ev_flag") or ""),
             )
 
             pred_side = "1" if (h_p >= a_p and h_p >= d_p) else ("2" if a_p >= d_p else "X")
@@ -2586,6 +2819,8 @@ def batch_simulate_bulletin_matches(
                 "sim_away_xg": round(float(la[i, 0]), 2),
                 "featured_score": feat_score_i,
                 "top_5_scores": top5,
+                "cond_win_scores": cond_win_i,
+                "tail_probs": tail_i,
                 "mc_home_pct": h_p,
                 "mc_draw_pct": d_p,
                 "mc_away_pct": a_p,
@@ -2624,10 +2859,20 @@ def batch_simulate_bulletin_matches(
             feat_fb, top5 = select_aligned_featured_score(
                 dc["top_scores"], h_p, d_p, a_p, o25_p, lh_v, la_v
             )
+            cond_fb = _extract_cond_win_scores([
+                (s.get("score", ""), float(s.get("pct") or 0.0)) for s in dc["top_scores"]
+            ])
+            tail_fb = {
+                "margin_3plus_pct": round(float(dc.get("3+ Fark", 0.0) or 0.0) * 100.0, 1),
+                "total_5plus_pct": round(max(0.0, 100.0 - float(dc.get("4.5 Alt", 0.92) or 0.92) * 100.0), 1),
+                "draw_0_0_pct": round(next((float(s.get("pct") or 0.0) for s in dc["top_scores"] if s.get("score") == "0-0"), 6.0), 1),
+            }
             verdict, _ = choose_calibrated_sim_verdict(
                 h_p, d_p, a_p, o15_p, o25_p, u35_p, kg_p, lh_v, la_v,
                 blocked_markets=sp.get("blocked_markets"),
                 is_cup=bool(sp.get("is_cup")),
+                horizon_status=str(sp.get("horizon_status") or ""),
+                ev_flag=str(sp.get("ev_flag") or ""),
             )
             pred_side = "1" if (h_p >= a_p and h_p >= d_p) else ("2" if a_p >= d_p else "X")
             out.append({
@@ -2635,6 +2880,8 @@ def batch_simulate_bulletin_matches(
                 "sim_away_xg": round(la_v, 2),
                 "featured_score": feat_fb,
                 "top_5_scores": top5,
+                "cond_win_scores": cond_fb,
+                "tail_probs": tail_fb,
                 "mc_home_pct": h_p,
                 "mc_draw_pct": d_p,
                 "mc_away_pct": a_p,
