@@ -9,7 +9,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v24.0 Playbook-04 Quant + 7/24 Otonom Bülten Simülasyon & Otopsi"
+REEF_VERSION = "Reef Harness v25.0 Apex-90 Seçici Sinyal + KNN Oran-Matik + Bayesçi Belirsizlik + ADEMP/MCSE"
 
 DEFAULT_ELITE_LEAGUES = [
     'turkiye super lig', 'süper lig', 'turkiye 1. lig', 'ingiltere premier', 'premier league', 'championship',
@@ -745,6 +745,12 @@ def init_db():
         ("ev_flag", "TEXT DEFAULT ''"),
         ("horizon_consensus", "TEXT DEFAULT ''"),
         ("confidence_band", "TEXT DEFAULT ''"),
+        ("signal_tier", "TEXT DEFAULT ''"),
+        ("signal_market", "TEXT DEFAULT ''"),
+        ("signal_prob_pct", "REAL DEFAULT 0.0"),
+        ("signal_reason", "TEXT DEFAULT ''"),
+        ("knn_analog_json", "TEXT DEFAULT ''"),
+        ("mcse_pct", "REAL DEFAULT 0.0"),
     ):
         _ensure_column(c, "simulation_logs", col_nm, col_def)
     for col_nm, col_def in (
