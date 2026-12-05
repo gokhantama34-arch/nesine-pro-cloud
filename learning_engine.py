@@ -2075,12 +2075,28 @@ def record_simulation_log(sim_result: dict, match_date: str = None):
     conn.close()
 
 
+def lock_prematch_prediction(conn, pred_id: int) -> bool:
+    """Playbook 04 (#124): Tahmini maç öncesi zaman damgalı değiştirilemez kilit altına alır."""
+    if not pred_id:
+        return False
+    try:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+        conn.execute(
+            "UPDATE predictions SET is_prematch_locked=1, locked_at=? WHERE id=? AND COALESCE(is_prematch_locked, 0)=0",
+            (now_utc, int(pred_id)),
+        )
+        return True
+    except Exception:
+        return False
+
+
 def bulk_record_bulletin_simulations(records: list) -> int:
     """
     Canlı bültendeki TÜM maçların (500 - 1.200+ maç) simülasyon & analiz tahminlerini
     tek bir hızlı SQLite toplu işleminde `simulation_logs` tablosuna kaydeder.
     Yeni maçları ekler; henüz sonuçlanmamış (`PENDING`) maçların tahmin/oran verilerini
-    en güncel kalibrasyon ve hata hafızasıyla tazeler. `VERIFIED` ve `VOID` maçlara dokunmaz.
+    en güncel kalibrasyon, Playbook 04 sinyalleri ve hata hafızasıyla tazeler.
+    `VERIFIED` ve `VOID` maçlara dokunmaz.
     """
     if not records:
         return 0
@@ -2111,6 +2127,13 @@ def bulk_record_bulletin_simulations(records: list) -> int:
         a_xg = float(rec.get("sim_away_xg") or 1.05)
         feat_s = str(rec.get("featured_score") or "1-0")
         top5_s = json.dumps(rec.get("top_5_scores") or [], ensure_ascii=False)
+        cond_s = json.dumps(rec.get("cond_win_scores") or {}, ensure_ascii=False)
+        tail_s = json.dumps(rec.get("tail_probs") or {}, ensure_ascii=False)
+        ref_pen = float(rec.get("referee_penalty_rate") or 0.0)
+        ref_card = float(rec.get("referee_card_median") or 0.0)
+        ev_flg = str(rec.get("ev_flag") or "")
+        hz_con = str(rec.get("horizon_consensus") or "")
+        conf_b = str(rec.get("confidence_band") or "")
         mc_h = float(rec.get("mc_home_pct") or 40.0)
         mc_d = float(rec.get("mc_draw_pct") or 28.0)
         mc_a = float(rec.get("mc_away_pct") or 32.0)
@@ -2128,6 +2151,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
         if st == "PENDING":
             to_update.append((
                 brid_s, league_s, h_xg, a_xg, feat_s, top5_s,
+                cond_s, tail_s, ref_pen, ref_card, ev_flg, hz_con, conf_b,
                 mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
                 verd_s, side_s, elite_i, apred_s, apred_s, aodds_f, aodds_f,
                 mkey,
@@ -2140,6 +2164,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
         to_insert.append((
             mkey, brid_s, home, away, league_s, dt,
             h_xg, a_xg, feat_s, top5_s,
+            cond_s, tail_s, ref_pen, ref_card, ev_flg, hz_con, conf_b,
             mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
             verd_s, side_s, "FULL_BULLETIN", elite_i, apred_s, aodds_f,
         ))
@@ -2153,10 +2178,12 @@ def bulk_record_bulletin_simulations(records: list) -> int:
         c.executemany("""INSERT OR IGNORE INTO simulation_logs
             (match_key, brid, home_team, away_team, league, match_date,
              sim_home_xg, sim_away_xg, featured_score, top_5_scores_json,
+             cond_win_scores_json, tail_probs_json, referee_penalty_rate, referee_card_median,
+             ev_flag, horizon_consensus, confidence_band,
              mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct, mc_under35_pct, mc_btts_pct,
              mc_over15_pct, mc_ht05_pct,
              sim_verdict, predicted_side, source_type, is_elite, analysis_pred, analysis_odds, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
     if to_update:
         c.executemany("""UPDATE simulation_logs
             SET brid = COALESCE(NULLIF(?, ''), brid),
@@ -2165,6 +2192,13 @@ def bulk_record_bulletin_simulations(records: list) -> int:
                 sim_away_xg = ?,
                 featured_score = ?,
                 top_5_scores_json = ?,
+                cond_win_scores_json = ?,
+                tail_probs_json = ?,
+                referee_penalty_rate = ?,
+                referee_card_median = ?,
+                ev_flag = ?,
+                horizon_consensus = ?,
+                confidence_band = ?,
                 mc_home_pct = ?,
                 mc_draw_pct = ?,
                 mc_away_pct = ?,
@@ -2935,12 +2969,13 @@ def maybe_auto_retrain_ml_ensemble(conn=None, min_new_verified: int = 150) -> di
     return {"retrained": retrained, "cur_verified": cur_ver, "prev_verified": prev_ver, "ml_res": ml_res}
 
 
-def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, direct_budget: int = 300) -> int:
+def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, direct_budget: int = 400) -> int:
     """
-    v23.0 Sıfır-VOID Tam Bülten & Manuel Simülasyon Doğrulama Motoru:
+    v24.0 Sıfır-VOID Tam Bülten & Manuel Simülasyon Doğrulama Motoru:
     1) `simulation_logs` tablosundaki TÜM `PENDING` (ve son 14 günde geçerli BRID'i olup `VOID`a düşmüş)
-       simülasyonları tarar. Bütçe aşımı nedeniyle henüz sorgulanamamış kayıtları ASLA erken `VOID` yapmaz.
-    2) Paralel 16 iş parçacığı (`direct_budget=300+`) ile `FULL_BULLETIN` maçlarını da eksiksiz çözer.
+       simülasyonları EN ESKİ TARİHTEN başlayarak (`match_date ASC, id ASC`) tarar; bütçeyi asla bugünün
+       oynanmamış gece maçlarına harcamaz.
+    2) Paralel 20 iş parçacığı (`direct_budget=400+`) ile `FULL_BULLETIN` maçlarını da eksiksiz çözer.
     3) Ardından `run_simulation_postmortem_autopsy`, `rebuild_error_memory`, `optimize_simulation_hyperparameters`
        ve `+150` yeni maçta `maybe_auto_retrain_ml_ensemble` çalıştırır.
     """
@@ -2958,11 +2993,11 @@ def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, d
     today_iso = today_dt.isoformat()
     void_recovery_cutoff = (today_dt - datetime.timedelta(days=14)).isoformat()
 
-    # Hem tüm PENDING kayıtları hem son 14 günde geçerli BRID'i olup VOID'a düşmüş kayıtları kurtar!
+    # Önce PENDING (EN ESKİ bitmiş maçlar en başta -> match_date ASC), sonra 14 günlük VOID kurtarma!
     c.execute("""SELECT * FROM simulation_logs
         WHERE status='PENDING'
            OR (status='VOID' AND brid IS NOT NULL AND brid != '' AND match_date >= ?)
-        ORDER BY CASE WHEN status='PENDING' THEN 0 ELSE 1 END, match_date DESC, id DESC""",
+        ORDER BY CASE WHEN status='PENDING' THEN 0 ELSE 1 END, match_date ASC, id ASC""",
         (void_recovery_cutoff,))
     pending_sims = [dict(r) for r in c.fetchall()]
 
@@ -3003,11 +3038,11 @@ def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, d
             else:
                 skipped_budget_ids.add(row["id"])
 
-    # 2. Aşama: Paralel 16 thread ile FULL_BULLETIN dahil tüm geçmiş/bugünkü eksik BRID skorlarını çek!
+    # 2. Aşama: Paralel 20 thread ile FULL_BULLETIN dahil tüm geçmiş/bugünkü eksik BRID skorlarını çek!
     direct_results = {}
     if need_direct_brids:
         try:
-            with ThreadPoolExecutor(max_workers=16) as pool:
+            with ThreadPoolExecutor(max_workers=20) as pool:
                 for b_id, res_d in zip(need_direct_brids, pool.map(_lookup_direct_brid_result, need_direct_brids)):
                     if res_d:
                         direct_results[b_id] = res_d
@@ -3716,7 +3751,8 @@ def get_simulation_calibration_report():
         featured_score, sim_verdict, analysis_pred, analysis_odds, analysis_won, source_type, is_elite,
         status, actual_score, actual_ht_score, side_correct, verdict_won,
         ou25_correct, btts_correct, ht_correct, brier_score, rps_score,
-        score_in_top5, exact_score_hit, xg_mae, calibration_note
+        score_in_top5, exact_score_hit, xg_mae, calibration_note,
+        cond_win_scores_json, tail_probs_json, ev_flag, horizon_consensus, confidence_band
         FROM simulation_logs
         WHERE status IN ('VERIFIED', 'PENDING')
         ORDER BY CASE WHEN status='VERIFIED' THEN 0 ELSE 1 END, id DESC LIMIT 40""")
@@ -3755,6 +3791,26 @@ def get_simulation_calibration_report():
     except Exception:
         pass
 
+    auto_cycle_status = {
+        "last_auto_cycle_at": "",
+        "last_auto_cycle_summary": {},
+        "last_auto_cycle_error": "",
+    }
+    try:
+        mrows = c.execute(
+            "SELECT meta_key, meta_value FROM system_meta WHERE meta_key IN ('last_auto_cycle_at', 'last_auto_cycle_summary', 'last_auto_cycle_error')"
+        ).fetchall()
+        m_dict = {str(r[0]): str(r[1] or "") for r in mrows}
+        auto_cycle_status["last_auto_cycle_at"] = m_dict.get("last_auto_cycle_at", "")
+        auto_cycle_status["last_auto_cycle_error"] = m_dict.get("last_auto_cycle_error", "")
+        if m_dict.get("last_auto_cycle_summary"):
+            try:
+                auto_cycle_status["last_auto_cycle_summary"] = json.loads(m_dict["last_auto_cycle_summary"])
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     conn.close()
     try:
         from ml_ensemble import get_ml_model_report
@@ -3771,6 +3827,7 @@ def get_simulation_calibration_report():
         "ml_model_report": ml_report,
         "error_memory_summary": error_memory_summary,
         "autopsy_summary": autopsy_summary,
+        "auto_cycle_status": auto_cycle_status,
         "top_pi_ratings": top_pi,
         "top_state_space_teams": top_ss,
         "top_league_calibrations": top_league_cal,
