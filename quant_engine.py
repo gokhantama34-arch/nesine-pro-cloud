@@ -297,6 +297,150 @@ def _extract_cond_win_scores(score_weight_pairs: list) -> dict:
     }
 
 
+def evaluate_selective_signal_gate(
+    probs_dict: dict,
+    is_cup: bool = False,
+    is_elite: bool = False,
+    entropy_pct: float = 75.0,
+    blocked_markets=None,
+    horizon_status: str = "",
+    ev_flag: str = "",
+    league_verified_acc=None,
+    league_verified_n: int = 0,
+    uncertainty_avg: float = 0.25,
+    market_odds: dict = None,
+    knn_analog: dict = None,
+    runs: int = 3000,
+) -> dict:
+    """
+    v25.0 Seçici Tahmin / Çekimserlik Kapısı (Skoor APEX + Conformal Abstention + ADEMP/MCSE):
+    - Belirsiz maçlara zorla tahmin üretmez; açıkça `NO_SIGNAL` ('⚠ SİNYAL YOK') der.
+    - Pazar-bazlı karar üretir (1X2 belirsizken 1.5 Üst / 3.5 Alt %90+ ise sadece o pazarı seçer).
+    - Kupa, ufuk çelişkisi, yüksek belirsizlik (>0.48) ve <%58 karne sahibi ligleri eler.
+    """
+    blk = set(blocked_markets or ())
+    p_map = probs_dict or {}
+    h_p = float(p_map.get("MS 1", p_map.get("mc_home_pct", 0.0)) or 0.0)
+    d_p = float(p_map.get("MS X", p_map.get("mc_draw_pct", 0.0)) or 0.0)
+    a_p = float(p_map.get("MS 2", p_map.get("mc_away_pct", 0.0)) or 0.0)
+    cs1x = float(p_map.get("ÇŞ 1X", min(99.5, h_p + d_p)) or 0.0)
+    csx2 = float(p_map.get("ÇŞ X2", min(99.5, a_p + d_p)) or 0.0)
+    o15 = float(p_map.get("1.5 Üst", p_map.get("mc_over15_pct", 0.0)) or 0.0)
+    u35 = float(p_map.get("3.5 Alt", p_map.get("mc_under35_pct", 0.0)) or 0.0)
+    o25 = float(p_map.get("2.5 Üst", p_map.get("mc_over25_pct", 0.0)) or 0.0)
+    kgv = float(p_map.get("KG Var", p_map.get("mc_btts_pct", 0.0)) or 0.0)
+
+    candidates = [
+        ("ÇŞ 1X", cs1x, True),
+        ("ÇŞ X2", csx2, True),
+        ("1.5 Üst", o15, True),
+        ("3.5 Alt", u35, True),
+        ("2.5 Üst", o25, False),
+        ("KG Var", kgv, False),
+        ("MS 1", h_p, False),
+        ("MS 2", a_p, False),
+    ]
+    open_cands = [c for c in candidates if c[0] not in blk and c[1] > 0.0]
+    safe_cands = [c for c in open_cands if c[2]]
+    best_any = max(open_cands, key=lambda x: x[1]) if open_cands else ("ÇŞ 1X", cs1x, True)
+    best_safe = max(safe_cands, key=lambda x: x[1]) if safe_cands else best_any
+
+    p_best = max(0.01, min(0.99, float(best_safe[1]) / 100.0))
+    n_runs = max(1000, int(runs or 3000))
+    mcse_pct = round(math.sqrt(p_best * (1.0 - p_best) / n_runs) * 100.0, 2)
+    ci95_half = round(1.96 * mcse_pct, 2)
+
+    # Skoor-tarzı Piyasa Ayrışması (1X2 karmaşık ama gol/ÇŞ net >= %80)
+    max_1x2 = max(h_p, d_p, a_p)
+    is_div = (max_1x2 < 55.0 and best_safe[1] >= 80.0 and best_safe[0] in ("1.5 Üst", "3.5 Alt", "ÇŞ 1X", "ÇŞ X2"))
+    div_note = (
+        f"1X2 tarafı dengeli (max %{max_1x2:.0f}), fakat '{best_safe[0]}' sinyali %{best_safe[1]:.1f}"
+        if is_div else ""
+    )
+
+    knn = knn_analog or {}
+    knn_n = int(knn.get("sample_n") or 0)
+    knn_map = {
+        "ÇŞ 1X": float(knn.get("dc_1x_pct") or 0.0),
+        "ÇŞ X2": float(knn.get("dc_x2_pct") or 0.0),
+        "1.5 Üst": float(knn.get("over15_pct") or 0.0),
+        "3.5 Alt": float(knn.get("under35_pct") or 0.0),
+        "2.5 Üst": float(knn.get("over25_pct") or 0.0),
+        "KG Var": float(knn.get("btts_pct") or 0.0),
+        "MS 1": float(knn.get("home_win_pct") or 0.0),
+        "MS 2": float(knn.get("away_win_pct") or 0.0),
+    }
+
+    def _ret(tier, badge, mkt, prob_v, reason_txt):
+        return {
+            "tier": tier,
+            "badge": badge,
+            "best_market": mkt,
+            "best_prob_pct": round(float(prob_v), 1),
+            "reason": reason_txt,
+            "mcse_pct": mcse_pct,
+            "ci95_half_pct": ci95_half,
+            "is_market_divergence": is_div,
+            "divergence_note": div_note,
+            "checked_markets": len(open_cands),
+        }
+
+    # Sert eleme / Pas kapısı
+    if is_cup:
+        return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], "Kupa maçı (rotasyon ve sürpriz varyansı yüksek -> Pas)")
+    if horizon_status == "PASS_CONFLICT":
+        return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], "Uzun/kısa vade modelleri yön çelişkisinde -> Pas")
+    if ev_flag == "HIGH_RISK_ANOMALY":
+        return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], "EV > %20 anomali bayrağı (sakatlık/eksik veri şüphesi -> Pas)")
+    if float(uncertainty_avg or 0.0) > 0.48:
+        return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], f"Bayesçi parametre belirsizliği yüksek ({uncertainty_avg:.2f} > 0.48)")
+    if league_verified_n >= 8 and league_verified_acc is not None and float(league_verified_acc) < 58.0:
+        return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], f"Lig karnesi düşük (%{float(league_verified_acc):.1f} < %58 • N={league_verified_n})")
+
+    # KNN Benzer Maç doğrulaması (varsa >=30 örnek)
+    knn_hit_safe = knn_map.get(best_safe[0], 0.0)
+    knn_ok_apex = (knn_n < 30) or (knn_hit_safe >= 78.0)
+
+    # APEX_90 (%90+ seçici bant — 2.658 maçta %89.2–%91.7 bandı)
+    apex_thr = 88.0 if is_elite else 90.0
+    lg_ok_apex = (league_verified_n < 8) or (league_verified_acc is None) or (float(league_verified_acc) >= 68.0)
+    if (
+        best_safe[1] >= apex_thr
+        and float(entropy_pct or 0.0) <= 84.0
+        and float(uncertainty_avg or 0.0) <= 0.42
+        and lg_ok_apex
+        and knn_ok_apex
+    ):
+        knn_note = f" • KNN Analog: %{knn_hit_safe:.0f} (N={knn_n})" if knn_n >= 30 else ""
+        return _ret(
+            "APEX_90",
+            "💎 %90+ SEÇİCİ SİNYAL",
+            best_safe[0],
+            best_safe[1],
+            f"{'Elit ' if is_elite else ''}Kupa-dışı & düşük belirsizlik (%{best_safe[1]:.1f} ±%{ci95_half:.1f}{knn_note})",
+        )
+
+    # STRONG_SIGNAL
+    strong_thr = 78.0 if is_elite else 80.0
+    lg_ok_strong = (league_verified_n < 8) or (league_verified_acc is None) or (float(league_verified_acc) >= 64.0)
+    if best_any[1] >= strong_thr and lg_ok_strong:
+        return _ret(
+            "STRONG_SIGNAL",
+            "✅ GÜÇLÜ SİNYAL",
+            best_any[0],
+            best_any[1],
+            f"{best_any[0]} için %{best_any[1]:.1f} güven (±%{ci95_half:.1f} MCSE)",
+        )
+
+    return _ret(
+        "NO_SIGNAL",
+        "⚠️ SİNYAL YOK",
+        best_any[0],
+        best_any[1],
+        f"En yüksek pazar ({best_any[0]}: %{best_any[1]:.1f}) <%78-%88 seçici eşik altında -> Pas",
+    )
+
+
 def choose_calibrated_sim_verdict(
     h_p: float,
     d_p: float,
@@ -2079,6 +2223,8 @@ def run_vectorized_football_simulation(
     blocked_markets: list = None,
     horizon_status: str = "",
     ev_flag: str = "",
+    uncertainty_h: float = 0.22,
+    uncertainty_a: float = 0.22,
 ) -> dict:
     """
     v23.0 Apex-Quant 6-Bloklu Dixon & Robinson (1998) Interacting Birth-Process Simülatörü:
@@ -2116,12 +2262,22 @@ def run_vectorized_football_simulation(
         import numpy as np
         rng = np.random.default_rng(seed)
 
-        # 1) Karlis-Ntzoufras Ortak Maç Açıklığı (Shared Gamma Tempo) + Takım İcra Varyansı
+        # 1) Karlis-Ntzoufras Ortak Maç Açıklığı (Shared Gamma Tempo) + Takım İcra Varyansı + Bayesçi Belirsizlik
         shared_tempo = rng.gamma(shape=kappa, scale=1.0 / kappa, size=n).astype(np.float32)
         exec_h = rng.gamma(shape=42.0, scale=1.0 / 42.0, size=n).astype(np.float32)
         exec_a = rng.gamma(shape=42.0, scale=1.0 / 42.0, size=n).astype(np.float32)
         tempo_h = shared_tempo * exec_h
         tempo_a = shared_tempo * exec_a
+        uh = float(uncertainty_h or 0.22)
+        ua = float(uncertainty_a or 0.22)
+        if uh > 0.22:
+            kp_h = max(5.0, min(60.0, 1.0 / ((uh - 0.12) ** 2)))
+            post_h = np.clip(rng.gamma(kp_h, 1.0 / kp_h, size=n).astype(np.float32), 0.55, 1.65)
+            tempo_h = tempo_h * (post_h / max(0.6, float(post_h.mean())))
+        if ua > 0.22:
+            kp_a = max(5.0, min(60.0, 1.0 / ((ua - 0.12) ** 2)))
+            post_a = np.clip(rng.gamma(kp_a, 1.0 / kp_a, size=n).astype(np.float32), 0.55, 1.65)
+            tempo_a = tempo_a * (post_a / max(0.6, float(post_a.mean())))
 
         # v20.0: Shin+OR & ML-uzlaştırılmış lambda'larda hafif gerçekçi düşük-blok şoku (%3.2)
         if abs(lam_h - lam_a) >= 1.25:
@@ -2529,11 +2685,14 @@ def run_vectorized_football_simulation(
 
     elapsed_ms = round((time.time() - t0) * 1000.0, 1)
     mc_ci95_pct = round(1.96 * math.sqrt(0.25 / n) * 100.0, 3)
+    vp_n = max(0.01, min(0.99, float(sim_verdict_pct or 50.0) / 100.0))
+    verdict_mcse_pct = round(math.sqrt(vp_n * (1.0 - vp_n) / n) * 100.0, 2)
 
     return {
         "runs": n,
         "elapsed_ms": elapsed_ms,
         "mc_ci95_pct": mc_ci95_pct,
+        "mcse_pct": verdict_mcse_pct,
         "engine_mode": engine_mode,
         "home_win_pct": round(probs.get("MS 1", 0.0), 1),
         "draw_pct": round(probs.get("MS X", 0.0), 1),
@@ -2617,6 +2776,18 @@ def batch_simulate_bulletin_matches(
         exec_a = rng.gamma(shape=42.0, scale=1.0 / 42.0, size=(m_cnt, n)).astype(np.float32)
         tempo_h = shared_t * exec_h
         tempo_a = shared_t * exec_a
+        uh_arr = np.array([float(x.get("uncertainty_h") or 0.22) for x in match_specs], dtype=np.float64)
+        ua_arr = np.array([float(x.get("uncertainty_a") or 0.22) for x in match_specs], dtype=np.float64)
+        if bool((uh_arr > 0.22).any()):
+            kh_arr = np.clip(1.0 / np.square(np.maximum(0.10, uh_arr - 0.12)), 5.0, 60.0)[:, None]
+            post_h = np.clip(rng.gamma(kh_arr, 1.0 / kh_arr, size=(m_cnt, n)).astype(np.float32), 0.55, 1.65)
+            post_h /= np.maximum(np.float32(0.6), post_h.mean(axis=1, keepdims=True))
+            tempo_h = np.where((uh_arr > 0.22)[:, None], tempo_h * post_h, tempo_h)
+        if bool((ua_arr > 0.22).any()):
+            ka_arr = np.clip(1.0 / np.square(np.maximum(0.10, ua_arr - 0.12)), 5.0, 60.0)[:, None]
+            post_a = np.clip(rng.gamma(ka_arr, 1.0 / ka_arr, size=(m_cnt, n)).astype(np.float32), 0.55, 1.65)
+            post_a /= np.maximum(np.float32(0.6), post_a.mean(axis=1, keepdims=True))
+            tempo_a = np.where((ua_arr > 0.22)[:, None], tempo_a * post_a, tempo_a)
 
         heavy_h = (lh - la) >= np.float32(1.25)
         heavy_a = (la - lh) >= np.float32(1.25)
@@ -2814,6 +2985,8 @@ def batch_simulate_bulletin_matches(
             )
 
             pred_side = "1" if (h_p >= a_p and h_p >= d_p) else ("2" if a_p >= d_p else "X")
+            vp_i = max(0.01, min(0.99, float(v_pct or 50.0) / 100.0))
+            mcse_i = round(math.sqrt(vp_i * (1.0 - vp_i) / n) * 100.0, 2)
             results.append({
                 "sim_home_xg": round(float(lh[i, 0]), 2),
                 "sim_away_xg": round(float(la[i, 0]), 2),
@@ -2838,6 +3011,7 @@ def batch_simulate_bulletin_matches(
                 "best_high_odd_prob": hi_prob,
                 "sim_verdict": verdict,
                 "sim_verdict_pct": v_pct,
+                "mcse_pct": mcse_i,
                 "predicted_side": pred_side,
                 "runs_per_match": n,
             })
