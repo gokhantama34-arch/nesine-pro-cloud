@@ -23,6 +23,7 @@ import html
 import json
 import math
 import time
+import hashlib
 import datetime
 import threading
 import subprocess
@@ -1866,3 +1867,54 @@ def get_live_match_context(home_team, away_team, league_name="", brid=None, forc
         "home": home_prof,
         "away": away_prof
     }
+
+
+_FIXTURE_HASH_STATE = {}
+
+
+def has_fixture_changed(matches: list, cache_key: str = "nesine_bulletin") -> bool:
+    """
+    Playbook 04 (#121): Harici fiksür/oran verisi çekildiğinde önceki snapshot ile
+    SHA-256 diff kontrolü yapar; birebir aynıysa gereksiz yeniden işleme bayrağı döndürür.
+    """
+    if not matches:
+        return False
+    digest_items = []
+    for m in matches[:1500]:
+        digest_items.append((
+            str(m.get("code") or m.get("brid") or ""),
+            str(m.get("date") or m.get("match_date") or ""),
+            str(m.get("1") or ""),
+            str(m.get("X") or ""),
+            str(m.get("2") or ""),
+            str(m.get("Üst") or m.get("o25") or ""),
+        ))
+    raw = json.dumps(sorted(digest_items), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    h = hashlib.sha256(raw).hexdigest()
+    prev = _FIXTURE_HASH_STATE.get(cache_key)
+    _FIXTURE_HASH_STATE[cache_key] = h
+    return prev != h
+
+
+def load_manual_odds_fallback(data_dir: str = None) -> list:
+    """
+    Playbook 04 (#121): Canlı bülten kaynağı geciktiğinde yerel `data/manual_odds_fallback.json`
+    üzerinden yedek fikstür & oran okur.
+    """
+    base_dir = data_dir or os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(base_dir, "data", "manual_odds_fallback.json"),
+        os.path.join(base_dir, "manual_odds_fallback.json"),
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    return data
+                if isinstance(data, dict) and isinstance(data.get("matches"), list):
+                    return data["matches"]
+            except Exception:
+                pass
+    return []
