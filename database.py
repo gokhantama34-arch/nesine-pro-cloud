@@ -9,7 +9,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v23.0 24/7 GitHub Autonomous Quant (30 Dk Otonom Bülten Simülasyon + Derin Otopsi + Nokta Atışı Skor + Bulut Beyin)"
+REEF_VERSION = "Reef Harness v24.0 Playbook-04 Quant + 7/24 Otonom Bülten Simülasyon & Otopsi"
 
 DEFAULT_ELITE_LEAGUES = [
     'turkiye super lig', 'süper lig', 'turkiye 1. lig', 'ingiltere premier', 'premier league', 'championship',
@@ -738,11 +738,27 @@ def init_db():
 
     for col_nm, col_def in (
         ("rps_score", "REAL"),
+        ("cond_win_scores_json", "TEXT DEFAULT ''"),
+        ("tail_probs_json", "TEXT DEFAULT ''"),
+        ("referee_penalty_rate", "REAL DEFAULT 0.0"),
+        ("referee_card_median", "REAL DEFAULT 0.0"),
+        ("ev_flag", "TEXT DEFAULT ''"),
+        ("horizon_consensus", "TEXT DEFAULT ''"),
+        ("confidence_band", "TEXT DEFAULT ''"),
     ):
-        try:
-            c.execute(f"ALTER TABLE simulation_logs ADD COLUMN {col_nm} {col_def}")
-        except Exception:
-            pass
+        _ensure_column(c, "simulation_logs", col_nm, col_def)
+    for col_nm, col_def in (
+        ("ev_pct", "REAL DEFAULT 0.0"),
+        ("ev_flag", "TEXT DEFAULT ''"),
+        ("quarter_kelly_pct", "REAL DEFAULT 0.0"),
+        ("horizon_consensus", "TEXT DEFAULT ''"),
+        ("dual_trend_status", "TEXT DEFAULT ''"),
+        ("is_prematch_locked", "INTEGER DEFAULT 0"),
+        ("locked_at", "TEXT DEFAULT ''"),
+    ):
+        _ensure_column(c, "predictions", col_nm, col_def)
+    _ensure_column(c, "saved_coupons", "shared_leg_risk_score", "REAL DEFAULT 0.0")
+    _ensure_column(c, "referee_profiles", "avg_penalties", "REAL DEFAULT 0.24")
     for col_nm, col_def in (
         ("temperature", "REAL DEFAULT 1.0"),
         ("avg_rps", "REAL DEFAULT 0.0"),
