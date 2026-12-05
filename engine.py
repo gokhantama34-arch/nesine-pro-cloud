@@ -8,6 +8,7 @@ import time
 import random
 import datetime
 import tempfile
+import threading
 import subprocess
 import unicodedata
 import urllib.request
@@ -37,6 +38,7 @@ from learning_engine import (
     get_simulation_calibration_report,
     get_last_learning_status,
     sync_odds_snapshots_and_detect_drops,
+    lock_prematch_prediction,
 )
 from quant_engine import (
     classify_match_tier,
@@ -46,6 +48,10 @@ from quant_engine import (
     is_cup_competition,
     choose_calibrated_sim_verdict,
     compute_baker_mchale_kelly,
+    evaluate_value_bet_band,
+    compute_quarter_kelly_stake,
+    apply_shot_corner_cap_heuristic,
+    compute_horizon_consensus,
     devig_1x2,
     devig_two_way,
     solve_implied_lambdas,
@@ -56,6 +62,8 @@ _BULLETIN_CACHE = {
     "raw_matches": []
 }
 _LAST_AUTO_CAPTURE_TS = 0.0
+_AUTO_CYCLE_LOCK = threading.Lock()
+PLAYBOOK04_DISCLAIMER = "Sonuçlar istatistiksel simülasyondur, tahmin veya garanti değildir."
 
 
 def _normalize_nesine_date_iso(raw_date, esd=None):
@@ -623,6 +631,118 @@ def _quick_log_match_expectation_to_sim(m):
         pass
 
 
+def check_dual_trend_alignment(odds_drop: dict, stat_trend: dict) -> str:
+    """
+    Playbook 04 (#131): Oran düşüş trendi ile model/istatistik yönünü çapraz doğrular.
+    """
+    od = odds_drop or {}
+    st = stat_trend or {}
+    if not od.get("has_drop"):
+        return "NEUTRAL"
+    drop_lbl = str(od.get("market") or od.get("label") or "").upper()
+    mkt = str(st.get("market") or "").upper()
+    h_p = float(st.get("home_win_pct") or 40.0)
+    a_p = float(st.get("away_win_pct") or 32.0)
+    o25_p = float(st.get("over25_pct") or 50.0)
+
+    if any(k in drop_lbl for k in ("MS 1", "1", "EV")):
+        if h_p >= a_p or mkt in ("MS 1", "ÇŞ 1X"):
+            return "ALIGNED_GREEN"
+        return "CONFLICT_WARNING"
+    if any(k in drop_lbl for k in ("MS 2", "2", "DEP")):
+        if a_p >= h_p or mkt in ("MS 2", "ÇŞ X2"):
+            return "ALIGNED_GREEN"
+        return "CONFLICT_WARNING"
+    if "ÜST" in drop_lbl or "2.5" in drop_lbl:
+        if o25_p >= 52.0 or "ÜST" in mkt:
+            return "ALIGNED_GREEN"
+        return "CONFLICT_WARNING"
+    return "NEUTRAL"
+
+
+def detect_artificial_streak(team_profile: dict) -> dict:
+    """
+    Playbook 04 (#140): Puan/seri görünümüne rağmen oyun içi xG/savunma kırılganlığı
+    yüksek olan 'yapay gidişat' takımlarını işaretler.
+    """
+    intel = team_profile or {}
+    ss_xg = ((intel.get("quant_summary") or {}).get("state_space_xg") or {})
+    h_xg = float(intel.get("calc_home_xg") or ss_xg.get("home_xg") or 1.3)
+    a_xg = float(intel.get("calc_away_xg") or ss_xg.get("away_xg") or 1.1)
+    h_form = str(intel.get("home_form") or "")
+    a_form = str(intel.get("away_form") or "")
+    h_wins = h_form.upper().count("G") + h_form.upper().count("W")
+    a_wins = a_form.upper().count("G") + a_form.upper().count("W")
+
+    if h_wins >= 4 and h_xg + 0.10 < a_xg:
+        return {"is_artificial": True, "reason": "Ev sahibi seri galibiyetlerine rağmen güncel xG dengesi aleyhine ('Yapay Gidişat')"}
+    if a_wins >= 4 and a_xg + 0.10 < h_xg:
+        return {"is_artificial": True, "reason": "Deplasman seri galibiyetlerine rağmen güncel xG dengesi zayıf ('Yapay Gidişat')"}
+    return {"is_artificial": False, "reason": ""}
+
+
+def check_user_market_conflict(model_probs: dict, selected_market: str) -> str:
+    """
+    Playbook 04 (#124): Modelin ana yönüyle çelişen ters yüksek oranlı pazar seçimini uyarır.
+    """
+    mp = model_probs or {}
+    mkt = str(selected_market or "").upper().strip()
+    o25 = float(mp.get("over25_pct") or 50.0)
+    if o25 >= 62.0 and ("3.5 ALT" in mkt or "4.5 ALT" in mkt or "2.5 ALT" in mkt):
+        return f"⚠️ Ters Pazar Uyarısı: Model 2.5 Üst beklentisi %{o25:.1f} iken '{selected_market}' seçildi!"
+    if o25 <= 38.0 and ("2.5 ÜST" in mkt or "3.5 ÜST" in mkt):
+        return f"⚠️ Ters Pazar Uyarısı: Model düşük skor (%2.5 Üst={o25:.1f}%) beklerken '{selected_market}' seçildi!"
+    return ""
+
+
+def check_coupon_correlation(coupons: list) -> dict:
+    """
+    Playbook 04 (#128): Kuponlar arası ortak kırılma ayağı (korelasyon) taraması yapar.
+    """
+    leg_map = {}
+    for cp in (coupons or []):
+        cno = cp.get("coupon_no")
+        for leg in (cp.get("matches") or []):
+            key = str(leg.get("code") or f"{leg.get('home')}_{leg.get('away')}")
+            leg_map.setdefault(key, {"match": f"{leg.get('home')} - {leg.get('away')}", "coupons": []})
+            if cno not in leg_map[key]["coupons"]:
+                leg_map[key]["coupons"].append(cno)
+    shared = {k: v for k, v in leg_map.items() if len(v["coupons"]) > 1}
+    per_coupon_risk = {}
+    for cp in (coupons or []):
+        cno = cp.get("coupon_no")
+        legs = cp.get("matches") or []
+        if not legs:
+            per_coupon_risk[cno] = 0.0
+            continue
+        sh_cnt = sum(1 for leg in legs if str(leg.get("code") or f"{leg.get('home')}_{leg.get('away')}") in shared)
+        per_coupon_risk[cno] = round(sh_cnt / len(legs), 2)
+    return {"shared_legs": list(shared.values()), "per_coupon_risk": per_coupon_risk}
+
+
+def _persist_auto_cycle_meta(at_iso: str, summary_dict: dict = None, err_msg: str = ""):
+    try:
+        conn = get_conn()
+        if at_iso:
+            conn.execute(
+                "INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at) VALUES ('last_auto_cycle_at', ?, CURRENT_TIMESTAMP)",
+                (str(at_iso),),
+            )
+        if summary_dict is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at) VALUES ('last_auto_cycle_summary', ?, CURRENT_TIMESTAMP)",
+                (json.dumps(summary_dict, ensure_ascii=False),),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at) VALUES ('last_auto_cycle_error', ?, CURRENT_TIMESTAMP)",
+            (str(err_msg or "")[:500],),
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
 def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000):
     """
     v19.0: Canlı bültendeki BÜTÜN 500 - 1.200+ maçın TAMAMINI tek bir vektörize 6-Bloklu
@@ -662,6 +782,7 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
         if int((learned_b.get("error_memory_away_side") or {}).get("is_blocked") or 0) == 1:
             blk_mkts.extend(["MS 2", "ÇŞ X2"])
         eligible_matches.append(m)
+        pb04 = an.get("playbook04") or {}
         specs.append({
             "lam_h": lh,
             "lam_a": la,
@@ -670,6 +791,8 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             "dispersion": qs.get("league_dispersion") or 16.0,
             "is_cup": is_cup_competition(m.get("league", "")),
             "blocked_markets": blk_mkts,
+            "horizon_status": str(pb04.get("horizon_consensus") or ""),
+            "ev_flag": str(pb04.get("ev_flag") or ""),
         })
 
     if not specs:
@@ -688,6 +811,8 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
     records = []
     for m, sim_o in zip(eligible_matches, sim_outputs):
         an = m.get("analysis") or {}
+        pb04 = an.get("playbook04") or {}
+        ref_o = an.get("referee") or {}
         records.append({
             "home": m.get("home"),
             "away": m.get("away"),
@@ -697,6 +822,11 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             "is_elite": bool(m.get("is_elite")),
             "analysis_pred": an.get("prediction") or "",
             "analysis_odds": float(an.get("estimated_odds") or 0.0),
+            "ev_flag": str(pb04.get("ev_flag") or ""),
+            "horizon_consensus": str(pb04.get("horizon_consensus") or ""),
+            "confidence_band": str(pb04.get("confidence_band") or ""),
+            "referee_penalty_rate": float(ref_o.get("avg_penalties") or 0.24),
+            "referee_card_median": float(ref_o.get("avg_yellows") or 4.1),
             **sim_o,
         })
 
@@ -793,113 +923,149 @@ def run_full_bulletin_simulation_capture(force_refresh=True):
 
 def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegram=False):
     """
-    v23.0 30 Dakikalık Otonom Tam Bülten Simülasyon, Otopsi ve Öz-Kalibrasyon Döngüsü:
-    1) Canlı Nesine bülteninin TAMAMINI zorunlu yenilemeyle çeker.
-    2) Bugünkü elit maçların eksik Sportradar verilerini paralel önbelleğe alır.
-    3) Bültendeki %100 TÜM maçları hata-hafızası & kupa-freniyle simüle edip `simulation_logs`'a yazar.
-    4) Bekleyen tüm tahmin, kupon ve simülasyonları sıfır-VOID politikasıyla kontrol eder (`direct_budget`>=450).
-    5) Maç Sonu Simülasyon Otopsisi (`sim_autopsy_log`), `error_memory_stats` ve +150 maçta ML retraining'i çalıştırır.
-    6) İstenirse Telegram'a kısa 30 dk özet raporu yollar.
+    v24.0 30 Dakikalık Otonom Tam Bülten Simülasyon, Otopsi ve Öz-Kalibrasyon Döngüsü:
+    1) `_AUTO_CYCLE_LOCK` ile çakışmasız tek geçiş (`skip_auto_capture=True`).
+    2) Önce/sonra gerçek SQLite delta ölçümü ile sıfır-sahte-0 raporlama.
+    3) Playbook 04 sinyalleriyle bültendeki %100 TÜM maçları simüle edip doğrular,
+       otopsi + hata hafızası + +150 maçta ML retraining çalıştırır.
+    4) Döngü özetini ve hatayı `system_meta` tablosuna kalıcı olarak yazar.
     """
     global _LAST_AUTO_CAPTURE_TS
-    _LAST_AUTO_CAPTURE_TS = 0.0
+    if not _AUTO_CYCLE_LOCK.acquire(blocking=False):
+        return {"ok": True, "skipped_busy": True}
+
     t0 = time.time()
+    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+    try:
+        _LAST_AUTO_CAPTURE_TS = 0.0
 
-    bul = fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=True)
-    all_matches = bul.get("matches") or []
-
-    # Bugünkü eksik Sportradar elit verilerini hızlıca önbelleğe al (max 16)
-    today_iso = datetime.date.today().isoformat()
-    miss_today = [
-        m["brid"] for m in all_matches
-        if m.get("brid") and m.get("is_elite")
-        and str(m.get("match_date") or "")[:10] == today_iso
-        and _cache_get(f"sr_match_v2_{m['brid']}") is None
-    ][:16]
-    if miss_today:
+        # Önce sayaç anlık görüntüsü (gerçek delta ölçümü için)
+        sim_before, ver_before, aut_before, lrn_before = 0, 0, 0, 0
         try:
-            with ThreadPoolExecutor(max_workers=8) as ex_sr:
-                list(ex_sr.map(fetch_sportradar_match_bundle, miss_today))
+            c0 = get_conn()
+            sim_before = c0.execute("SELECT COUNT(*) FROM simulation_logs").fetchone()[0] or 0
+            ver_before = c0.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED'").fetchone()[0] or 0
+            aut_before = c0.execute("SELECT COUNT(*) FROM sim_autopsy_log").fetchone()[0] or 0
+            lrn_before = c0.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone()[0] or 0
+            c0.close()
         except Exception:
             pass
 
-    cap_res = bulk_capture_all_bulletin_simulations(all_matches, runs_per_match=runs_per_match)
-    learn_res = auto_resolve_pending_autopsies(force_refresh=True, direct_budget=int(direct_budget or 450))
-    extra_ver = 0
+        bul = fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=True, skip_auto_capture=True)
+        all_matches = bul.get("matches") or []
 
-    aut_res = {}
-    em_res = {}
-    ml_ret = {}
-    try:
-        conn = get_conn()
-        aut_res = run_simulation_postmortem_autopsy(conn)
-        em_res = rebuild_error_memory(conn)
-        ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
-        conn.commit()
-        conn.close()
-    except Exception:
-        pass
+        today_iso = datetime.date.today().isoformat()
+        miss_today = [
+            m["brid"] for m in all_matches
+            if m.get("brid") and m.get("is_elite")
+            and str(m.get("match_date") or "")[:10] == today_iso
+            and _cache_get(f"sr_match_v2_{m['brid']}") is None
+        ][:16]
+        if miss_today:
+            try:
+                with ThreadPoolExecutor(max_workers=8) as ex_sr:
+                    list(ex_sr.map(fetch_sportradar_match_bundle, miss_today))
+            except Exception:
+                pass
 
-    try:
-        from learning_engine import refresh_learning_snapshot
-        refresh_learning_snapshot()
-    except Exception:
-        pass
+        cap_res = bulk_capture_all_bulletin_simulations(all_matches, runs_per_match=runs_per_match)
+        learn_res = auto_resolve_pending_autopsies(force_refresh=True, direct_budget=int(direct_budget or 450))
 
-    rep = get_simulation_calibration_report()
-    fb = rep.get("full_bulletin_stats") or {}
-    cal = rep.get("calibration") or {}
-    em_sum = rep.get("error_memory_summary") or {}
-    aut_sum = rep.get("autopsy_summary") or {}
-    lrn_rep = (learn_res or {}).get("report") or {}
-    tot_ver_now = int(lrn_rep.get("verified_simulations") or 0) + int(extra_ver or 0)
-
-    summary = {
-        "ok": True,
-        "elapsed_sec": round(time.time() - t0, 1),
-        "bulletin_count": len(all_matches),
-        "simulated_count": cap_res.get("scanned", 0),
-        "newly_captured": cap_res.get("newly_captured", 0),
-        "newly_verified": tot_ver_now,
-        "newly_learned_matches": int(lrn_rep.get("newly_learned_matches") or 0),
-        "total_verified": fb.get("total_verified", 0),
-        "pending_total": fb.get("pending_total", 0),
-        "verdict_acc_pct": fb.get("verdict_acc_pct", 0.0),
-        "exact_hit_pct": cal.get("exact_hit_pct", 0.0),
-        "top5_hit_pct": cal.get("top5_hit_pct", 0.0),
-        "active_blocks": em_sum.get("blocked_count", 0),
-        "new_autopsies": aut_res.get("new_autopsies", 0),
-        "total_autopsies": aut_sum.get("total_autopsies", 0),
-        "ml_retrained": bool(ml_ret.get("retrained")),
-    }
-
-    if send_telegram and os.environ.get("NESINE_DRY_NO_TELEGRAM") != "1":
-        top_lessons = (aut_sum.get("recent_lessons") or [])[:2]
-        lessons_txt = "\n".join(
-            f"• {x.get('home_team')}-{x.get('away_team')} ({x.get('actual_score')}): {x.get('error_type')}"
-            for x in top_lessons
-        ) or "• Yeni kritik hata yok"
-        tg_msg = (
-            f"🤖 *NESİNE PRO v23.0 — 30 DK OTONOM DÖNGÜ*\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📡 *Bülten:* {summary['simulated_count']} maç simüle (+{summary['newly_captured']} yeni)\n"
-            f"🔎 *Doğrulama:* +{summary['newly_verified']} sim • +{summary['newly_learned_matches']} arşiv maçı\n"
-            f"📊 *Genel Karne:* {summary['total_verified']} doğrulanmış • *%{summary['verdict_acc_pct']}* Karar • "
-            f"Top5 *%{summary['top5_hit_pct']}* • Tam Skor *%{summary['exact_hit_pct']}*\n"
-            f"🛡️ *Hata Kilidi:* {summary['active_blocks']} aktif blok • +{summary['new_autopsies']} yeni otopsi "
-            f"(Toplam {summary['total_autopsies']})\n"
-            f"⏳ *Bekleyen:* {summary['pending_total']} maç | ⏱️ {summary['elapsed_sec']} sn\n"
-            f"🔬 *Son Otopsi Notları:*\n{lessons_txt}"
-        )
+        aut_res = {}
+        em_res = {}
+        ml_ret = {}
         try:
-            ok_t, msg_t = send_telegram_message(tg_msg)
-            summary["telegram_sent"] = ok_t
-            summary["telegram_msg"] = msg_t
-        except Exception as e:
-            summary["telegram_sent"] = False
-            summary["telegram_msg"] = str(e)
+            conn = get_conn()
+            aut_res = run_simulation_postmortem_autopsy(conn)
+            em_res = rebuild_error_memory(conn)
+            ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
 
-    return summary
+        try:
+            from learning_engine import refresh_learning_snapshot
+            refresh_learning_snapshot()
+        except Exception:
+            pass
+
+        sim_after, ver_after, aut_after, lrn_after = sim_before, ver_before, aut_before, lrn_before
+        try:
+            c1 = get_conn()
+            sim_after = c1.execute("SELECT COUNT(*) FROM simulation_logs").fetchone()[0] or sim_before
+            ver_after = c1.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED'").fetchone()[0] or ver_before
+            aut_after = c1.execute("SELECT COUNT(*) FROM sim_autopsy_log").fetchone()[0] or aut_before
+            lrn_after = c1.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone()[0] or lrn_before
+            c1.close()
+        except Exception:
+            pass
+
+        rep = get_simulation_calibration_report()
+        fb = rep.get("full_bulletin_stats") or {}
+        cal = rep.get("calibration") or {}
+        em_sum = rep.get("error_memory_summary") or {}
+        aut_sum = rep.get("autopsy_summary") or {}
+        lrn_rep = (learn_res or {}).get("report") or {}
+
+        real_new_cap = max(int(cap_res.get("newly_captured") or 0), max(0, sim_after - sim_before))
+        real_new_ver = max(int(lrn_rep.get("verified_simulations") or 0), max(0, ver_after - ver_before))
+        real_new_aut = max(int(aut_res.get("new_autopsies") or 0), max(0, aut_after - aut_before))
+        real_new_lrn = max(int(lrn_rep.get("newly_learned_matches") or 0), max(0, lrn_after - lrn_before))
+
+        summary = {
+            "ok": True,
+            "ran_at_utc": now_utc,
+            "elapsed_sec": round(time.time() - t0, 1),
+            "bulletin_count": len(all_matches),
+            "simulated_count": cap_res.get("scanned", 0),
+            "newly_captured": real_new_cap,
+            "newly_verified": real_new_ver,
+            "newly_learned_matches": real_new_lrn,
+            "total_verified": fb.get("total_verified", 0),
+            "pending_total": fb.get("pending_total", 0),
+            "verdict_acc_pct": fb.get("verdict_acc_pct", 0.0),
+            "exact_hit_pct": cal.get("exact_hit_pct", 0.0),
+            "top5_hit_pct": cal.get("top5_hit_pct", 0.0),
+            "active_blocks": em_sum.get("blocked_count", 0),
+            "new_autopsies": real_new_aut,
+            "total_autopsies": aut_sum.get("total_autopsies", 0),
+            "ml_retrained": bool(ml_ret.get("retrained")),
+        }
+
+        if send_telegram and os.environ.get("NESINE_DRY_NO_TELEGRAM") != "1":
+            top_lessons = (aut_sum.get("recent_lessons") or [])[:2]
+            lessons_txt = "\n".join(
+                f"• {x.get('home_team')}-{x.get('away_team')} ({x.get('actual_score')}): {x.get('error_type')}"
+                for x in top_lessons
+            ) or "• Yeni kritik hata yok"
+            tg_msg = (
+                f"🤖 *NESİNE PRO v24.0 — 30 DK OTONOM DÖNGÜ*\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📡 *Bülten:* {summary['simulated_count']} maç simüle (+{summary['newly_captured']} yeni)\n"
+                f"🔎 *Doğrulama:* +{summary['newly_verified']} sim • +{summary['newly_learned_matches']} arşiv maçı\n"
+                f"📊 *Genel Karne:* {summary['total_verified']} doğrulanmış • *%{summary['verdict_acc_pct']}* Karar • "
+                f"Top5 *%{summary['top5_hit_pct']}* • Tam Skor *%{summary['exact_hit_pct']}*\n"
+                f"🛡️ *Hata Kilidi:* {summary['active_blocks']} aktif blok • +{summary['new_autopsies']} yeni otopsi "
+                f"(Toplam {summary['total_autopsies']})\n"
+                f"⏳ *Bekleyen:* {summary['pending_total']} maç | ⏱️ {summary['elapsed_sec']} sn\n"
+                f"🔬 *Son Otopsi Notları:*\n{lessons_txt}"
+            )
+            try:
+                ok_t, msg_t = send_telegram_message(tg_msg)
+                summary["telegram_sent"] = ok_t
+                summary["telegram_msg"] = msg_t
+            except Exception as e:
+                summary["telegram_sent"] = False
+                summary["telegram_msg"] = str(e)
+
+        _persist_auto_cycle_meta(now_utc, summary_dict=summary, err_msg="")
+        return summary
+    except Exception as e:
+        _persist_auto_cycle_meta(now_utc, summary_dict={"ok": False, "error": str(e)}, err_msg=str(e))
+        raise
+    finally:
+        _AUTO_CYCLE_LOCK.release()
 
 
 def auto_capture_daily_bulletin_predictions(analyzed_matches):
@@ -940,17 +1106,27 @@ def auto_capture_daily_bulletin_predictions(analyzed_matches):
     conn = get_conn()
     c = conn.cursor()
     added = 0
+    now_lock_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     for m in picked:
         an = m["analysis"]
+        pb04 = an.get("playbook04") or {}
         m_date = m.get("match_date") or today_iso
         mid = f"AUTO_{m_date}_{m.get('code')}"
         try:
             c.execute("""INSERT OR IGNORE INTO predictions
-                (match_id, brid, league, home_team, away_team, match_date, prediction, odds, rule_id, rule_desc, market_count, coupon_type, confidence, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OTONOM BÜLTEN', ?, 'PENDING')""",
+                (match_id, brid, league, home_team, away_team, match_date, prediction, odds, rule_id, rule_desc,
+                 market_count, coupon_type, confidence, ev_pct, ev_flag, quarter_kelly_pct, horizon_consensus,
+                 dual_trend_status, is_prematch_locked, locked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OTONOM BÜLTEN', ?, ?, ?, ?, ?, ?, 1, ?, 'PENDING')""",
                 (mid, str(m.get("brid") or ""), m["league"], m["home"], m["away"], m_date,
                  an["prediction"], round(float(an["estimated_odds"]), 2), an["rule_id"],
-                 an["rule_desc"], m.get("mc", 90), an["confidence"]))
+                 an["rule_desc"], m.get("mc", 90), an["confidence"],
+                 float(pb04.get("ev_pct") or an.get("ev_pct") or 0.0),
+                 str(pb04.get("ev_flag") or ""),
+                 float(pb04.get("quarter_kelly_pct") or 0.0),
+                 str(pb04.get("horizon_consensus") or ""),
+                 str(pb04.get("dual_trend_status") or ""),
+                 now_lock_utc))
             if c.rowcount > 0:
                 added += 1
         except Exception:
@@ -960,7 +1136,7 @@ def auto_capture_daily_bulletin_predictions(analyzed_matches):
     return added
 
 
-def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=False):
+def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=False, skip_auto_capture=False):
     """
     Nesine canlı bültenindeki BÜTÜN futbol maçlarını (650+ maç) eksiksiz çeker;
     öne çıkan elit karşılaşmalar için Sportradar canlı form/puan/seri verilerini paralel önbelleğe alır
@@ -1078,7 +1254,7 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
         _BULLETIN_CACHE["total_bulletin_count"] = len(raw_matches)
 
     # Canlı bültenden en yüksek güvenli elit karşılaşmaları otomatik takip & öğrenme havuzuna ekle
-    if source == "NESINE_CANLI_BULTEN_TAMAMI" and not elite_only:
+    if source == "NESINE_CANLI_BULTEN_TAMAMI" and not elite_only and not skip_auto_capture:
         try:
             auto_capture_daily_bulletin_predictions(out)
         except Exception:
@@ -2169,6 +2345,76 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "league_rich_stats": quant.get("league_rich_stats") or {},
     }
 
+    # Playbook 04 (#121, #124, #127, #130, #131, #140) Karar Kapısı Sinyalleri
+    ev_info_pb = evaluate_value_bet_band(best_q["p_true"], est_odds)
+    qk_info_pb = compute_quarter_kelly_stake(best_q["p_true"], est_odds, bankroll=1000.0, max_cap_pct=2.5)
+    cal_1x2_pb = quant.get("calibrated_1x2") or quant["devig_1x2"]
+    dv_1x2_pb = quant["devig_1x2"]
+    goal_pk_pb = quant.get("goal_pick") or {}
+    long_p_pb = {
+        "1": dv_1x2_pb.get("p1", 40.0),
+        "X": dv_1x2_pb.get("px", 28.0),
+        "2": dv_1x2_pb.get("p2", 32.0),
+        "o25": goal_pk_pb.get("p_mkt", 50.0),
+    }
+    short_p_pb = {
+        "1": cal_1x2_pb.get("p1", 40.0),
+        "X": cal_1x2_pb.get("px", 28.0),
+        "2": cal_1x2_pb.get("p2", 32.0),
+        "o25": goal_pk_pb.get("p_true", 50.0),
+    }
+    hz_info_pb = compute_horizon_consensus(long_p_pb, short_p_pb, min_conf=0.65, goal_min_conf=0.70)
+    dual_trend_pb = check_dual_trend_alignment(
+        odds_drop_info,
+        {
+            "home_win_pct": cal_1x2_pb.get("p1", 40.0),
+            "away_win_pct": cal_1x2_pb.get("p2", 32.0),
+            "over25_pct": goal_pk_pb.get("p_true", 50.0),
+            "market": pred,
+        },
+    )
+    art_streak_pb = detect_artificial_streak(intel)
+    rich_lg = quant.get("league_rich_stats") or {}
+    sot_base = float(rich_lg.get("avg_sot") or 8.8) * 0.5
+    t_lbl = "TOP" if tier_info["tier"] == 1 else ("MID" if tier_info["tier"] == 2 else "BOTTOM_6")
+    sot_cap_h = apply_shot_corner_cap_heuristic(sot_base * 1.08, sot_base * 0.96, league_tier=t_lbl, is_home=True, stat_type="sot")
+    sot_cap_a = apply_shot_corner_cap_heuristic(sot_base * 0.92, sot_base * 1.04, league_tier=t_lbl, is_home=False, stat_type="sot")
+
+    if not is_veto:
+        pb_pen = 0
+        if ev_info_pb["flag"] == "HIGH_RISK_ANOMALY":
+            pb_pen += 6
+            warnings.append(f"⚠️ EV Anomali Bayrağı (+%{ev_info_pb['ev_pct']} > %20): Eksik kadro/gecikmiş oran riski (#127).")
+        if hz_info_pb["status"] == "PASS_CONFLICT":
+            pb_pen += 5
+            warnings.append(f"⚠️ Çift Ufuk Çelişkisi ({hz_info_pb['long_side']} vs {hz_info_pb['short_side']}): Güven eşiği düşürüldü (#121/#130).")
+        if art_streak_pb.get("is_artificial"):
+            pb_pen += 5
+            warnings.append(f"⚠️ {art_streak_pb['reason']} (#140).")
+        if dual_trend_pb == "CONFLICT_WARNING":
+            pb_pen += 3
+            warnings.append("⚠️ Oran hareketi ile istatistik trendi zıt yönde (#131).")
+        if pb_pen > 0:
+            confidence = max(55, confidence - min(12, pb_pen))
+
+    playbook04_obj = {
+        "ev_pct": ev_info_pb["ev_pct"],
+        "edge_pct": ev_info_pb["edge_pct"],
+        "ev_flag": ev_info_pb["flag"],
+        "quarter_kelly_pct": qk_info_pb["quarter_kelly_pct"],
+        "quarter_kelly_capped": qk_info_pb["capped"],
+        "horizon_consensus": hz_info_pb["status"],
+        "horizon_long_side": hz_info_pb["long_side"],
+        "horizon_short_side": hz_info_pb["short_side"],
+        "confidence_band": hz_info_pb["confidence_band"],
+        "dual_trend_status": dual_trend_pb,
+        "artificial_streak": art_streak_pb,
+        "sot_cap_home": sot_cap_h,
+        "sot_cap_away": sot_cap_a,
+        "disclaimer": PLAYBOOK04_DISCLAIMER,
+    }
+    intel["quant_summary"]["playbook04"] = playbook04_obj
+
     # Tekrarlı kuralları temizle
     unique_triggered = []
     for tr in triggered:
@@ -2204,6 +2450,7 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "triggered_rules": unique_triggered,
         "warnings": warnings,
         "intelligence": intel,
+        "playbook04": playbook04_obj,
         "odds_drop": odds_drop_info,
         "odds_summary": {
             "o1": o1, "ox": ox, "o2": o2,
@@ -2346,14 +2593,24 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                     pass
         ex_fin.shutdown(wait=False, cancel_futures=True)
 
-    # 1) Sıkı Kalite Kalkanı: Elit Lig + Güven + Hata-Hafızası Kilitsiz Maçlar
+    # 1) Sıkı Kalite Kalkanı: Elit Lig + Güven + Hata-Hafızası + Playbook 04 Çift-Ufuk/Anomali Kilitsiz Maçlar
     qualified = [
         m for m in all_matches
         if m.get("is_elite")
         and m["analysis"].get("coupon_qualified")
         and not m["analysis"].get("is_veto")
         and not m["analysis"].get("error_blocked")
+        and (m["analysis"].get("playbook04") or {}).get("ev_flag") != "HIGH_RISK_ANOMALY"
+        and (m["analysis"].get("playbook04") or {}).get("horizon_consensus") != "PASS_CONFLICT"
     ]
+    if len(qualified) < 2:
+        qualified = [
+            m for m in all_matches
+            if m.get("is_elite")
+            and m["analysis"].get("coupon_qualified")
+            and not m["analysis"].get("is_veto")
+            and not m["analysis"].get("error_blocked")
+        ]
     if len(qualified) < 2:
         qualified = [
             m for m in all_matches
@@ -2787,9 +3044,9 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
 
     coupons_out = []
     unique_coupon_matches = {}
-    conn = get_conn()
-    c = conn.cursor()
     today_str = datetime.date.today().isoformat()
+    pending_pred_inserts = []
+    now_lock_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
 
     for cno, title, sys_type, leg_pairs in planned_coupons:
         total_odds = 1.0
@@ -2797,6 +3054,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         for m, p_dict in leg_pairs:
             unique_coupon_matches[m["code"]] = m
             an = m["analysis"]
+            pb04 = an.get("playbook04") or {}
             intel = an.get("intelligence", {})
             pundit = intel.get("pundit_consensus", {})
             pr = p_dict["market"]
@@ -2805,7 +3063,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             fair_odd = float(p_dict.get("fair_odd") or round(100.0 / max(10.0, p_true), 2))
             ev_pct = float(p_dict.get("ev_pct") or round((od * (p_true / 100.0) - 1.0) * 100.0, 1))
             ev_txt = f"+{ev_pct}%" if ev_pct >= 0 else f"{ev_pct}%"
-            rl_code = "QUANT-v22"
+            rl_code = "QUANT-v24"
             reason_extra = f" | {p_dict['reason']}" if p_dict.get("reason") else ""
             rl_desc = f"Gerçek Olasılık: %{p_true} | Adil Oran: {fair_odd:.2f} | Değer: {ev_txt} | Uyum: %{an.get('model_agreement_pct', 90)}{reason_extra}"
             m_date = m.get("match_date") or today_str
@@ -2816,6 +3074,8 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             mot_obj = an.get("motivation") or intel.get("motivation") or {}
             ed_obj = an.get("editor_consensus") or intel.get("editor_consensus") or {}
             nw_obj = an.get("news_signals") or intel.get("news_signals") or {}
+            leg_ev = evaluate_value_bet_band(p_true, od)
+            leg_qk = compute_quarter_kelly_stake(p_true, od, bankroll=1000.0, max_cap_pct=2.5)
             items.append({
                 "code": m["code"],
                 "brid": m_brid,
@@ -2829,6 +3089,11 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 "p_true": p_true,
                 "fair_odd": fair_odd,
                 "ev_pct": ev_pct,
+                "ev_flag": leg_ev["flag"],
+                "quarter_kelly_pct": leg_qk["quarter_kelly_pct"],
+                "horizon_consensus": pb04.get("horizon_consensus", ""),
+                "confidence_band": pb04.get("confidence_band", ""),
+                "dual_trend_status": pb04.get("dual_trend_status", ""),
                 "rule_code": rl_code,
                 "rule_desc": rl_desc,
                 "confidence": an["confidence"],
@@ -2852,15 +3117,14 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 "error_memory_alerts": (an.get("error_memory_alerts") or [])[:2],
             })
             if save_to_db:
-                try:
-                    mid = f"{m_date}_{m['code']}_Q{cno}"
-                    c.execute("""INSERT OR IGNORE INTO predictions
-                        (match_id, brid, league, home_team, away_team, match_date, prediction, odds, rule_id, rule_desc, market_count, coupon_type, confidence, status)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
-                        (mid, m_brid, m["league"], m["home"], m["away"], m_date,
-                         pr, round(od, 2), an["rule_id"], rl_desc, m.get("mc", 95), f"KUPON-{cno}", an["confidence"]))
-                except Exception:
-                    pass
+                mid = f"{m_date}_{m['code']}_Q{cno}"
+                pending_pred_inserts.append((
+                    mid, m_brid, m["league"], m["home"], m["away"], m_date,
+                    pr, round(od, 2), an["rule_id"], rl_desc, m.get("mc", 95), f"KUPON-{cno}", an["confidence"],
+                    leg_ev["ev_pct"], leg_ev["flag"], leg_qk["quarter_kelly_pct"],
+                    str(pb04.get("horizon_consensus") or ""), str(pb04.get("dual_trend_status") or ""),
+                    now_lock_utc,
+                ))
 
         total_odds = round(total_odds, 2)
         coupon_obj = {
@@ -2877,7 +3141,33 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         }
         coupons_out.append(coupon_obj)
 
-        if save_to_db and items:
+    corr_report = check_coupon_correlation(coupons_out)
+    for cp in coupons_out:
+        cp_risk = float((corr_report.get("per_coupon_risk") or {}).get(cp.get("coupon_no"), 0.0))
+        cp["shared_leg_risk_score"] = cp_risk
+        cp["disclaimer"] = PLAYBOOK04_DISCLAIMER
+
+    conn = get_conn()
+    c = conn.cursor()
+    if save_to_db:
+        for row_p in pending_pred_inserts:
+            try:
+                c.execute("""INSERT OR IGNORE INTO predictions
+                    (match_id, brid, league, home_team, away_team, match_date, prediction, odds, rule_id, rule_desc,
+                     market_count, coupon_type, confidence, ev_pct, ev_flag, quarter_kelly_pct, horizon_consensus,
+                     dual_trend_status, is_prematch_locked, locked_at, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'PENDING')""", row_p)
+            except Exception:
+                pass
+        for cp in coupons_out:
+            items = cp.get("matches") or []
+            if not items:
+                continue
+            cno = cp["coupon_no"]
+            title = cp["title"]
+            sys_type = cp["system_type"]
+            total_odds = cp["total_odds"]
+            sh_risk = float(cp.get("shared_leg_risk_score") or 0.0)
             m_json = json.dumps(items, ensure_ascii=False)
             c.execute("SELECT matches_json FROM saved_coupons WHERE coupon_no=? ORDER BY id DESC LIMIT 1", (cno,))
             prev_row = c.fetchone()
@@ -2892,9 +3182,9 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                     same_as_prev = False
             if not same_as_prev:
                 c.execute("""INSERT INTO saved_coupons
-                    (title, coupon_no, system_type, total_odds, matches_json, status, hit_count, total_matches, resolved_count, won_odds)
-                    VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, 0, 0.0)""",
-                    (title, cno, sys_type, total_odds, m_json, len(items)))
+                    (title, coupon_no, system_type, total_odds, matches_json, status, hit_count, total_matches, resolved_count, won_odds, shared_leg_risk_score)
+                    VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, 0, 0.0, ?)""",
+                    (title, cno, sys_type, total_odds, m_json, len(items), sh_risk))
 
     conn.commit()
     conn.close()
@@ -2924,6 +3214,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         "analyzed_pool_count": len(qualified),
         "rejected_quarantine_count": rejected_count,
         "quality_shield_note": shield_note,
+        "correlation_report": corr_report,
         "coupons": coupons_out,
         "formatted_text": md_text,
         "obsidian_path": obs_path
@@ -3350,6 +3641,9 @@ def calculate_bankroll_plan(total_bankroll=1000.0, risk_profile="DENGELI", custo
         })
     share_sum = sum(raw_shares) or 1.0
     weights = [(s / share_sum) * total_deploy_ratio for s in raw_shares]
+    # Playbook 04 (#122): Tek kupona all-in yığılmayı (%90+ pay) engelle
+    if len(weights) > 1:
+        weights = [min(0.65, w) for w in weights]
 
     plan_items = []
     total_staked = 0.0
@@ -3359,6 +3653,10 @@ def calculate_bankroll_plan(total_bankroll=1000.0, risk_profile="DENGELI", custo
     for idx, cp in enumerate(active_coupons):
         w = weights[idx]
         allocated_tl = round(bankroll * w, 2)
+        qk_safe_pct = round(min(2.5, float((kelly_meta[idx] if idx < len(kelly_meta) else {}).get("kelly_fraction_pct") or 1.5) * 0.25), 2)
+        if qk_safe_pct <= 0:
+            qk_safe_pct = 0.75
+        qk_safe_tl = round(bankroll * (qk_safe_pct / 100.0), 2)
         total_staked += allocated_tl
         matches = cp.get("matches", [])
         odds_list = [float(m.get("odds") or m.get("odd") or 1.50) for m in matches]
@@ -3393,6 +3691,8 @@ def calculate_bankroll_plan(total_bankroll=1000.0, risk_profile="DENGELI", custo
                 "title": cp.get("title", "KUPON 5: SÜRPRİZ MEGA VURGUN"),
                 "system_type": f"Sistem 2, 3, 4 ({n_cols} Kolon • 2+ Tutta Öder)",
                 "allocated_tl": allocated_tl,
+                "quarter_kelly_cap_2_5_pct": qk_safe_pct,
+                "quarter_kelly_tl": qk_safe_tl,
                 "unit_column_tl": unit_stake,
                 "total_odds": round(tot_c5, 2),
                 "min_2_return": min_2_hit,
@@ -3421,6 +3721,8 @@ def calculate_bankroll_plan(total_bankroll=1000.0, risk_profile="DENGELI", custo
                 "title": cp.get("title", f"Kupon {idx+1}"),
                 "system_type": "Sistem 3, 4 (5 Kolon)",
                 "allocated_tl": allocated_tl,
+                "quarter_kelly_cap_2_5_pct": qk_safe_pct,
+                "quarter_kelly_tl": qk_safe_tl,
                 "unit_column_tl": unit_stake,
                 "total_odds": round(quad, 2),
                 "min_3_return": min_3_hit_return,
@@ -3443,6 +3745,8 @@ def calculate_bankroll_plan(total_bankroll=1000.0, risk_profile="DENGELI", custo
                 "title": cp.get("title", "KUPON 5: SÜPER KARMA BANKO"),
                 "system_type": "İdeal Banko Kombine (Tek Kolon)",
                 "allocated_tl": allocated_tl,
+                "quarter_kelly_cap_2_5_pct": qk_safe_pct,
+                "quarter_kelly_tl": qk_safe_tl,
                 "unit_column_tl": allocated_tl,
                 "total_odds": round(tot_odd, 2),
                 "min_3_return": 0.0,
@@ -3460,6 +3764,8 @@ def calculate_bankroll_plan(total_bankroll=1000.0, risk_profile="DENGELI", custo
         "expected_safe_return": round(expected_safe_return, 2),
         "max_total_return": round(max_total_return, 2),
         "max_net_profit": round(max_total_return - total_staked, 2),
+        "quarter_kelly_cap_pct": 2.5,
+        "disclaimer": PLAYBOOK04_DISCLAIMER,
         "coupons_plan": plan_items
     }
 
@@ -3747,6 +4053,8 @@ def simulate_match_engine(payload):
         market_cal={} if ml_cal_active else (cal.get("market_cal") or {}),
         is_cup=is_cup_sim,
         blocked_markets=blocked_sim,
+        horizon_status=str((analysis.get("playbook04") or {}).get("horizon_consensus") or ""),
+        ev_flag=str((analysis.get("playbook04") or {}).get("ev_flag") or ""),
     )
 
     top_5_scores = sim_mc["top_5_scores"]
@@ -3978,11 +4286,14 @@ def simulate_match_engine(payload):
     mc_btts_pct = sim_mc["btts_pct"]
     mc_ht_goal_pct = sim_mc["ht_goal_pct"]
 
+    pb04_sim = analysis.get("playbook04") or {}
     cal_v_mkt, cal_v_pct = choose_calibrated_sim_verdict(
         mc_home_pct, mc_draw_pct, mc_away_pct,
         sim_mc.get("over15_pct", 74.0), mc_over25_pct, mc_under35_pct, mc_btts_pct,
         sim_home_lambda, sim_away_lambda,
         blocked_markets=blocked_sim, is_cup=is_cup_sim,
+        horizon_status=str(pb04_sim.get("horizon_consensus") or ""),
+        ev_flag=str(pb04_sim.get("ev_flag") or ""),
     )
     best_val_sim = (sim_mc.get("market_highlights") or {}).get("best_value")
     if (
@@ -4036,6 +4347,8 @@ def simulate_match_engine(payload):
         "news_signals": news_info,
         "editor_consensus": ed_info,
         "error_memory_alerts": em_alerts,
+        "playbook04": pb04_sim,
+        "disclaimer": PLAYBOOK04_DISCLAIMER,
         "active_temperature": active_temp,
         "calibration": cal,
     }
