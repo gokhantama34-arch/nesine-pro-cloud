@@ -1084,6 +1084,31 @@ def predict_match_ml(feat_dict: dict, shin_1x2: tuple, base_binary: dict = None)
         else:
             bin_out[mk] = bp
 
+    horizon_consensus = {}
+    try:
+        from quant_engine import compute_horizon_consensus
+        # Uzun ufuk (Klasik Shin + Pi + tarihsel) vs kisa ufuk (form/momentum kaydirilmis GBDT/Softmax)
+        form_delta = max(-0.22, min(0.22, float((feat_dict or {}).get("pi_diff", 0.0) or 0.0) * 0.04))
+        long_probs = {
+            "1": max(0.02, float(B1[0, 0])),
+            "X": max(0.02, float(B1[0, 1])),
+            "2": max(0.02, float(B1[0, 2])),
+            "o25": float(base_binary.get("2.5 Üst", 0.50)),
+        }
+        s1 = max(0.02, (q1 + float(p_gbdt[0])) * 0.5 + form_delta)
+        s2 = max(0.02, (q2 + float(p_gbdt[2])) * 0.5 - form_delta)
+        sx = max(0.02, (qx + float(p_gbdt[1])) * 0.5)
+        st = max(1e-6, s1 + sx + s2)
+        short_probs = {
+            "1": s1 / st,
+            "X": sx / st,
+            "2": s2 / st,
+            "o25": float(bin_out.get("2.5 Üst", base_binary.get("2.5 Üst", 0.50))),
+        }
+        horizon_consensus = compute_horizon_consensus(long_probs, short_probs, min_conf=0.65, goal_min_conf=0.70)
+    except Exception:
+        horizon_consensus = {}
+
     return {
         "used_ml": True,
         "p1": q1,
@@ -1093,6 +1118,7 @@ def predict_match_ml(feat_dict: dict, shin_1x2: tuple, base_binary: dict = None)
         "p_gbdt": p_gbdt,
         "binary": bin_out,
         "stack_weights": sw,
+        "horizon_consensus": horizon_consensus,
     }
 
 
