@@ -150,7 +150,7 @@ def main():
             b64 = base64.b64encode(f.read()).decode("ascii")
         g_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/{rel_p}?ref={branch}"
         st_f, f_info = _gh_api("GET", g_url, token)
-        body = {"message": f"Sync v24.0 Playbook-04 cloud file: {rel_p}", "content": b64, "branch": branch}
+        body = {"message": f"Sync v25.0 Apex-90 cloud file: {rel_p}", "content": b64, "branch": branch}
         if st_f == 200 and f_info.get("sha"):
             body["sha"] = f_info["sha"]
         st_p, p_res = _gh_api("PUT", f"https://api.github.com/repos/{owner}/{repo_name}/contents/{rel_p}", token, body)
