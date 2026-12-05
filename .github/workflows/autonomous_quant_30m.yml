@@ -2,7 +2,7 @@ name: Nesine Pro Quant 24/7 Cloud Brain (Every 30m)
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "11,41 * * * *"
   workflow_dispatch: {}
 
 concurrency:
