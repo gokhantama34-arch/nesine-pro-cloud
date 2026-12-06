@@ -9,7 +9,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v25.0 Apex-90 Seçici Sinyal + KNN Oran-Matik + Bayesçi Belirsizlik + ADEMP/MCSE"
+REEF_VERSION = "Reef Harness v26.0 Swarm-Intel — Telegram İstihbarat Ağı + Apex-90 + KNN Oran-Matik + ADEMP/MCSE"
 
 DEFAULT_ELITE_LEAGUES = [
     'turkiye super lig', 'süper lig', 'turkiye 1. lig', 'ingiltere premier', 'premier league', 'championship',
@@ -727,6 +727,78 @@ def init_db():
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
 
+    # v26.0 Telegram Swarm-Intel İstihbarat Ağı Tabloları
+    c.execute("""CREATE TABLE IF NOT EXISTS tg_sources (
+        username TEXT PRIMARY KEY,
+        title TEXT DEFAULT '',
+        discovery_query TEXT DEFAULT '',
+        tier TEXT DEFAULT 'PROBATION',
+        status TEXT DEFAULT 'ACTIVE',
+        subscribers INTEGER DEFAULT 0,
+        total_messages INTEGER DEFAULT 0,
+        total_picks INTEGER DEFAULT 0,
+        verified_picks INTEGER DEFAULT 0,
+        wins INTEGER DEFAULT 0,
+        losses INTEGER DEFAULT 0,
+        hit_rate_pct REAL DEFAULT 0.0,
+        flat_roi_pct REAL DEFAULT 0.0,
+        avg_odds REAL DEFAULT 0.0,
+        clv_avg_pct REAL DEFAULT 0.0,
+        news_signals_count INTEGER DEFAULT 0,
+        surprise_hits INTEGER DEFAULT 0,
+        deleted_picks_count INTEGER DEFAULT 0,
+        edited_after_kickoff_count INTEGER DEFAULT 0,
+        dishonesty_rate REAL DEFAULT 0.0,
+        league_specialties_json TEXT DEFAULT '{}',
+        last_post_at TEXT DEFAULT '',
+        last_polled_at TEXT DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS tg_messages_raw (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL,
+        msg_id INTEGER NOT NULL,
+        posted_at TEXT DEFAULT '',
+        text_hash TEXT DEFAULT '',
+        text_snippet TEXT DEFAULT '',
+        is_edited INTEGER DEFAULT 0,
+        is_deleted INTEGER DEFAULT 0,
+        first_seen_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(username, msg_id)
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS tg_signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL,
+        msg_id INTEGER NOT NULL,
+        brid TEXT DEFAULT '',
+        match_key TEXT DEFAULT '',
+        match_date TEXT DEFAULT '',
+        league TEXT DEFAULT '',
+        home_team TEXT DEFAULT '',
+        away_team TEXT DEFAULT '',
+        signal_type TEXT DEFAULT 'PICK',
+        market TEXT DEFAULT '',
+        raw_odd REAL DEFAULT 0.0,
+        nesine_odd_at_post REAL DEFAULT 0.0,
+        closing_odd REAL DEFAULT 0.0,
+        clv_pct REAL DEFAULT 0.0,
+        snippet TEXT DEFAULT '',
+        is_prematch_locked INTEGER DEFAULT 1,
+        status TEXT DEFAULT 'PENDING',
+        actual_score TEXT DEFAULT '',
+        ht_score TEXT DEFAULT '',
+        beat_simulation INTEGER DEFAULT 0,
+        posted_at TEXT DEFAULT '',
+        verified_at TEXT DEFAULT '',
+        UNIQUE(username, msg_id, match_key, market)
+    )""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_tg_signals_brid ON tg_signals(brid)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_tg_signals_status ON tg_signals(status)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_tg_signals_match_date ON tg_signals(match_date)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_tg_messages_user ON tg_messages_raw(username, msg_id)")
+
     # v19.0 Lig-Bazlı MLE Dixon-Coles rho, Ev Avantajı, İY Gol Payı ve Overdispersion (Kappa)
     for col_nm, col_def in (
         ("dc_rho", "REAL DEFAULT -0.085"),
@@ -751,8 +823,13 @@ def init_db():
         ("signal_reason", "TEXT DEFAULT ''"),
         ("knn_analog_json", "TEXT DEFAULT ''"),
         ("mcse_pct", "REAL DEFAULT 0.0"),
+        ("tg_signal_count", "INTEGER DEFAULT 0"),
+        ("tg_consensus_market", "TEXT DEFAULT ''"),
+        ("tg_intel_flag", "TEXT DEFAULT ''"),
+        ("tg_intel_json", "TEXT DEFAULT ''"),
     ):
         _ensure_column(c, "simulation_logs", col_nm, col_def)
+    _ensure_column(c, "sim_autopsy_log", "tg_intel_note", "TEXT DEFAULT ''")
     for col_nm, col_def in (
         ("ev_pct", "REAL DEFAULT 0.0"),
         ("ev_flag", "TEXT DEFAULT ''"),
