@@ -42,6 +42,7 @@ from learning_engine import (
     query_similar_matches_knn,
     compute_ademp_mcse_audit,
     run_strategy_backtest,
+    canonical_team_tokens,
 )
 from quant_engine import (
     classify_match_tier,
@@ -60,6 +61,25 @@ from quant_engine import (
     devig_two_way,
     solve_implied_lambdas,
 )
+try:
+    from telegram_intel import (
+        run_telegram_intel_cycle,
+        verify_telegram_signals_and_update_sources,
+        build_telegram_intel_map_for_bulletin,
+        get_telegram_intel_for_match,
+        get_telegram_swarm_summary,
+    )
+except Exception:
+    def run_telegram_intel_cycle(*args, **kwargs):
+        return {"ok": False}
+    def verify_telegram_signals_and_update_sources(*args, **kwargs):
+        return {"ok": False, "verified_now": 0}
+    def build_telegram_intel_map_for_bulletin(*args, **kwargs):
+        return {}
+    def get_telegram_intel_for_match(*args, **kwargs):
+        return {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
+    def get_telegram_swarm_summary(*args, **kwargs):
+        return {"ok": False, "active_sources": 0, "sharp_sources": 0, "total_signals": 0}
 
 _BULLETIN_CACHE = {
     "timestamp": 0.0,
@@ -831,12 +851,23 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
     records = []
     apex90_cnt = 0
     strong_cnt = 0
+    try:
+        tg_map = build_telegram_intel_map_for_bulletin(eligible_matches)
+    except Exception:
+        tg_map = {}
     for m, emeta, sim_o in zip(eligible_matches, eligible_meta, sim_outputs):
         an = m.get("analysis") or {}
         pb04 = an.get("playbook04") or {}
         ref_o = an.get("referee") or {}
         lg_str = str(m.get("league") or "")
         lg_acc, lg_n = lg_acc_map.get(lg_str.lower(), (None, 0))
+        brid_k = str(m.get("brid") or "")
+        tg_m = tg_map.get(f"brid:{brid_k}") if (brid_k and f"brid:{brid_k}" in tg_map) else None
+        if tg_m is None:
+            _, hk_tg = canonical_team_tokens(m.get("home") or "")
+            _, ak_tg = canonical_team_tokens(m.get("away") or "")
+            dt_tg = str(m.get("match_date") or today_iso)[:10]
+            tg_m = tg_map.get(f"key:{dt_tg}__{hk_tg}__{ak_tg}")
         try:
             knn_a = query_similar_matches_knn(
                 sim_o.get("mc_home_pct", 40.0), sim_o.get("mc_draw_pct", 28.0),
@@ -859,6 +890,7 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             uncertainty_avg=emeta["unc_avg"],
             knn_analog=knn_a,
             runs=runs_per_match,
+            tg_intel=tg_m,
         )
         if sig_o["tier"] == "APEX_90":
             apex90_cnt += 1
@@ -866,6 +898,19 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             strong_cnt += 1
         sim_o["knn_analog"] = knn_a
         sim_o["selective_signal"] = sig_o
+        if tg_m:
+            sim_o["telegram_intel"] = tg_m
+        tg_sig_cnt = int((tg_m or {}).get("total_signals") or 0)
+        tg_cons_mkt = str((tg_m or {}).get("sharp_consensus_market") or (tg_m or {}).get("consensus_market") or "")
+        tg_flag_s = str(sig_o.get("tg_intel_flag") or "")
+        tg_json_s = json.dumps({
+            "total_signals": tg_sig_cnt,
+            "consensus_market": tg_cons_mkt,
+            "sharp_count": int((tg_m or {}).get("sharp_count") or 0),
+            "has_squad_news_shock": bool((tg_m or {}).get("has_squad_news_shock")),
+            "news_alerts": (tg_m or {}).get("news_alerts") or [],
+            "surprise_tips": (tg_m or {}).get("surprise_tips") or [],
+        }, ensure_ascii=False) if tg_m else ""
         records.append({
             "home": m.get("home"),
             "away": m.get("away"),
@@ -886,6 +931,10 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             "signal_reason": sig_o["reason"],
             "knn_analog": knn_a,
             "mcse_pct": float(sim_o.get("mcse_pct") or sig_o.get("mcse_pct") or 0.0),
+            "tg_signal_count": tg_sig_cnt,
+            "tg_consensus_market": tg_cons_mkt,
+            "tg_intel_flag": tg_flag_s,
+            "tg_intel_json": tg_json_s,
             **sim_o,
         })
 
@@ -1015,6 +1064,12 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
         bul = fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=True, skip_auto_capture=True)
         all_matches = bul.get("matches") or []
 
+        tg_cycle = {}
+        try:
+            tg_cycle = run_telegram_intel_cycle(all_matches, discover_if_needed=True, max_poll=45)
+        except Exception:
+            tg_cycle = {}
+
         today_iso = datetime.date.today().isoformat()
         miss_today = [
             m["brid"] for m in all_matches
@@ -1035,9 +1090,14 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
         aut_res = {}
         em_res = {}
         ml_ret = {}
+        tg_ver = {}
         try:
             conn = get_conn()
             aut_res = run_simulation_postmortem_autopsy(conn)
+            try:
+                tg_ver = verify_telegram_signals_and_update_sources(evaluate_score_vs_prediction, conn)
+            except Exception:
+                tg_ver = {}
             em_res = rebuild_error_memory(conn)
             ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
             conn.commit()
@@ -1074,6 +1134,7 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
         real_new_aut = max(int(aut_res.get("new_autopsies") or 0), max(0, aut_after - aut_before))
         real_new_lrn = max(int(lrn_rep.get("newly_learned_matches") or 0), max(0, lrn_after - lrn_before))
 
+        tg_rep = (tg_cycle.get("summary") or rep.get("telegram_intel") or {})
         summary = {
             "ok": True,
             "ran_at_utc": now_utc,
@@ -1094,6 +1155,11 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
             "new_autopsies": real_new_aut,
             "total_autopsies": aut_sum.get("total_autopsies", 0),
             "ml_retrained": bool(ml_ret.get("retrained")),
+            "tg_active_sources": int(tg_rep.get("active_sources") or 0),
+            "tg_sharp_sources": int(tg_rep.get("sharp_sources") or 0),
+            "tg_matched_signals": int(tg_cycle.get("signals_inserted") or 0),
+            "tg_verified_now": int(tg_ver.get("verified_now") or 0),
+            "tg_news_shocks": int(tg_cycle.get("news_inserted") or 0),
         }
 
         if send_telegram and os.environ.get("NESINE_DRY_NO_TELEGRAM") != "1":
@@ -1103,10 +1169,11 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
                 for x in top_lessons
             ) or "• Yeni kritik hata yok"
             tg_msg = (
-                f"🤖 *NESİNE PRO v25.0 — 30 DK OTONOM DÖNGÜ*\n"
+                f"🤖 *NESİNE PRO v26.0 — 30 DK OTONOM DÖNGÜ*\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📡 *Bülten:* {summary['simulated_count']} maç simüle (+{summary['newly_captured']} yeni)\n"
                 f"💎 *%90+ Seçici Sinyal:* {summary['apex90_count']} maç (Güçlü: {summary['strong_signal_count']})\n"
+                f"🛰️ *Telegram Ağı:* {summary['tg_active_sources']} kanal ({summary['tg_sharp_sources']} Sharp) • +{summary['tg_matched_signals']} sinyal • +{summary['tg_verified_now']} doğrulama\n"
                 f"🔎 *Doğrulama:* +{summary['newly_verified']} sim • +{summary['newly_learned_matches']} arşiv maçı\n"
                 f"📊 *Genel Karne:* {summary['total_verified']} doğrulanmış • *%{summary['verdict_acc_pct']}* Karar • "
                 f"Top5 *%{summary['top5_hit_pct']}* • Tam Skor *%{summary['exact_hit_pct']}*\n"
@@ -2501,6 +2568,15 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
     cand_probs_an.setdefault("ÇŞ 1X", round(cal_1x2_pb.get("p1", 40.0) + cal_1x2_pb.get("px", 28.0), 1))
     cand_probs_an.setdefault("ÇŞ X2", round(cal_1x2_pb.get("p2", 32.0) + cal_1x2_pb.get("px", 28.0), 1))
     blk_an = [c_it["market"] for c_it in (quant.get("all_candidates") or []) if isinstance(c_it, dict) and c_it.get("error_blocked")]
+    try:
+        tg_an = get_telegram_intel_for_match(
+            brid=str(m.get("brid") or ""),
+            home=home,
+            away=away,
+            match_date=str(m.get("match_date") or "")[:10],
+        )
+    except Exception:
+        tg_an = {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
     sel_sig_an = evaluate_selective_signal_gate(
         cand_probs_an,
         is_cup=is_cup_competition(league),
@@ -2514,6 +2590,7 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         uncertainty_avg=round((uh_an + ua_an) * 0.5, 3),
         knn_analog=knn_an,
         runs=3000,
+        tg_intel=tg_an,
     )
 
     # Tekrarlı kuralları temizle
@@ -2534,6 +2611,7 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "motivation": quant.get("motivation") or {},
         "referee": quant.get("referee") or {},
         "news_signals": quant.get("news_signals") or {},
+        "telegram_intel": tg_an,
         "tier_label": tier_info["tier_label"],
         "rule_id": rule_id,
         "rule_code": f"KURAL-{rule_id:02d}",
@@ -2789,6 +2867,8 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
     banko_pool = []
     banko_fallback = []
     for m in qualified:
+        if (m["analysis"].get("telegram_intel") or {}).get("has_squad_news_shock"):
+            continue
         qs = (m["analysis"].get("intelligence") or {}).get("quant_summary") or {}
         cands_k1 = []
         if qs.get("safe_pick"):
@@ -3081,7 +3161,14 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             if max(lgs.values()) > 2:
                 continue
             sweet_mult = 1.0 if tot_o <= 1200.0 else (0.75 if tot_o <= 3000.0 else 0.45)
-            rank_score = joint_p * sweet_mult * (1.0 + 0.08 * elite_cnt) * (0.92 ** reuse_cnt)
+            tg_conf_legs = 0
+            for m_obj, pk, _ in combo:
+                tgi = m_obj["analysis"].get("telegram_intel") or {}
+                surp_mkts = {str(st.get("market") or "") for st in (tgi.get("surprise_tips") or [])}
+                if pk["market"] in surp_mkts or (tgi.get("sharp_consensus_market") == pk["market"]):
+                    tg_conf_legs += 1
+            tg_mult = 1.12 ** tg_conf_legs if tg_conf_legs > 0 else 1.0
+            rank_score = joint_p * sweet_mult * tg_mult * (1.0 + 0.08 * elite_cnt) * (0.92 ** reuse_cnt)
             valid_combos.append((rank_score, tot_o, joint_p, [(x[0], x[1]) for x in combo]))
 
         c5_legs = []
@@ -3218,6 +3305,13 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 "editor_note": ed_obj.get("consensus_note") or "",
                 "news_alert": ((nw_obj.get("headlines") or [""])[0]),
                 "error_memory_alerts": (an.get("error_memory_alerts") or [])[:2],
+                "tg_intel_note": (
+                    f"📡 Telegram ({(an.get('telegram_intel') or {}).get('total_signals', 0)} sinyal"
+                    + (f" • Sharp: {(an.get('telegram_intel') or {}).get('sharp_consensus_market')}" if (an.get("telegram_intel") or {}).get("sharp_consensus_market") else "")
+                    + ")"
+                    if (an.get("telegram_intel") or {}).get("total_signals", 0) > 0
+                    else ""
+                ),
             })
             if save_to_db:
                 mid = f"{m_date}_{m['code']}_Q{cno}"
@@ -4244,6 +4338,25 @@ def simulate_match_engine(payload):
             "score": "0-0",
             "text": em_alerts[0]
         })
+    try:
+        tg_sim = get_telegram_intel_for_match(
+            brid=str(brid or ""),
+            home=home,
+            away=away,
+            match_date=str(payload.get("match_date") or "")[:10],
+        )
+    except Exception:
+        tg_sim = {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
+    if tg_sim.get("total_signals", 0) > 0:
+        tg_cons_lbl = tg_sim.get("sharp_consensus_market") or tg_sim.get("consensus_market") or "Haber"
+        tg_warn = " ⚠️ KADRO/SAKATLIK ŞOKU!" if tg_sim.get("has_squad_news_shock") else ""
+        timeline.append({
+            "minute": 5,
+            "type": "TELEGRAM_INTEL",
+            "side": "BOTH",
+            "score": "0-0",
+            "text": f"📡 Telegram İstihbarat Ağı: {tg_sim['total_signals']} kanal sinyali (Ağırlık: {tg_cons_lbl}{tg_warn})."
+        })
 
     # Kullanıcının İlk 11 üzerinde manuel seçtiği sakat / yorgun oyuncu etkileri
     for p in home_lineup:
@@ -4446,6 +4559,7 @@ def simulate_match_engine(payload):
         uncertainty_avg=round((uh_sim + ua_sim) * 0.5, 3),
         knn_analog=knn_sim,
         runs=mc_runs,
+        tg_intel=tg_sim,
     )
 
     result_dict = {
@@ -4492,6 +4606,7 @@ def simulate_match_engine(payload):
         "playbook04": pb04_sim,
         "knn_analog": knn_sim,
         "selective_signal": sel_sim,
+        "telegram_intel": tg_sim,
         "disclaimer": PLAYBOOK04_DISCLAIMER,
         "active_temperature": active_temp,
         "calibration": cal,
