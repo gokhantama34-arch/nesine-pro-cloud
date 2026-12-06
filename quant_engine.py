@@ -311,12 +311,13 @@ def evaluate_selective_signal_gate(
     market_odds: dict = None,
     knn_analog: dict = None,
     runs: int = 3000,
+    tg_intel: dict = None,
 ) -> dict:
     """
-    v25.0 Seçici Tahmin / Çekimserlik Kapısı (Skoor APEX + Conformal Abstention + ADEMP/MCSE):
+    v26.0 Seçici Tahmin / Çekimserlik Kapısı (Skoor APEX + Conformal Abstention + ADEMP/MCSE + Telegram Swarm-Intel):
     - Belirsiz maçlara zorla tahmin üretmez; açıkça `NO_SIGNAL` ('⚠ SİNYAL YOK') der.
     - Pazar-bazlı karar üretir (1X2 belirsizken 1.5 Üst / 3.5 Alt %90+ ise sadece o pazarı seçer).
-    - Kupa, ufuk çelişkisi, yüksek belirsizlik (>0.48) ve <%58 karne sahibi ligleri eler.
+    - Kupa, ufuk çelişkisi, yüksek belirsizlik (>0.48), <%58 karne sahibi ligler ve Telegram kadro/sakatlık şokunu eler.
     """
     blk = set(blocked_markets or ())
     p_map = probs_dict or {}
@@ -371,7 +372,21 @@ def evaluate_selective_signal_gate(
         "MS 2": float(knn.get("away_win_pct") or 0.0),
     }
 
-    def _ret(tier, badge, mkt, prob_v, reason_txt):
+    tg = tg_intel or {}
+    tg_flag = ""
+    tg_extra_note = ""
+    if tg.get("has_squad_news_shock"):
+        tg_flag = "NEWS_SHOCK"
+    elif tg.get("is_public_crowd_trap") and tg.get("crowd_trap_market") == best_safe[0]:
+        tg_flag = "CROWD_TRAP"
+        tg_extra_note = " • ⚠️ Kalabalık Tuzağı Freni"
+    elif tg.get("sharp_consensus_market") == best_safe[0] and int(tg.get("sharp_consensus_count") or 0) >= 1:
+        tg_flag = "SHARP_CONFLUENCE"
+        tg_extra_note = f" • 📡 Telegram Sharp Onayı ({tg.get('sharp_consensus_count')})"
+    elif tg.get("surprise_tips"):
+        tg_flag = "SURPRISE_CONFLUENCE"
+
+    def _ret(tier, badge, mkt, prob_v, reason_txt, flag_override=None):
         return {
             "tier": tier,
             "badge": badge,
@@ -383,9 +398,12 @@ def evaluate_selective_signal_gate(
             "is_market_divergence": is_div,
             "divergence_note": div_note,
             "checked_markets": len(open_cands),
+            "tg_intel_flag": tg_flag if flag_override is None else flag_override,
         }
 
     # Sert eleme / Pas kapısı
+    if tg.get("has_squad_news_shock"):
+        return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], "Telegram İstihbarat Uyarısı: Kadro/Sakatlık şoku tespit edildi -> Pas", "NEWS_SHOCK")
     if is_cup:
         return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], "Kupa maçı (rotasyon ve sürpriz varyansı yüksek -> Pas)")
     if horizon_status == "PASS_CONFLICT":
@@ -402,7 +420,7 @@ def evaluate_selective_signal_gate(
     knn_ok_apex = (knn_n < 30) or (knn_hit_safe >= 78.0)
 
     # APEX_90 (%90+ seçici bant — 2.658 maçta %89.2–%91.7 bandı)
-    apex_thr = 88.0 if is_elite else 90.0
+    apex_thr = (88.0 if is_elite else 90.0) + (1.5 if tg_flag == "CROWD_TRAP" else 0.0)
     lg_ok_apex = (league_verified_n < 8) or (league_verified_acc is None) or (float(league_verified_acc) >= 68.0)
     if (
         best_safe[1] >= apex_thr
@@ -417,11 +435,11 @@ def evaluate_selective_signal_gate(
             "💎 %90+ SEÇİCİ SİNYAL",
             best_safe[0],
             best_safe[1],
-            f"{'Elit ' if is_elite else ''}Kupa-dışı & düşük belirsizlik (%{best_safe[1]:.1f} ±%{ci95_half:.1f}{knn_note})",
+            f"{'Elit ' if is_elite else ''}Kupa-dışı & düşük belirsizlik (%{best_safe[1]:.1f} ±%{ci95_half:.1f}{knn_note}{tg_extra_note})",
         )
 
     # STRONG_SIGNAL
-    strong_thr = 78.0 if is_elite else 80.0
+    strong_thr = (78.0 if is_elite else 80.0) + (1.5 if tg_flag == "CROWD_TRAP" else 0.0)
     lg_ok_strong = (league_verified_n < 8) or (league_verified_acc is None) or (float(league_verified_acc) >= 64.0)
     if best_any[1] >= strong_thr and lg_ok_strong:
         return _ret(
@@ -429,7 +447,7 @@ def evaluate_selective_signal_gate(
             "✅ GÜÇLÜ SİNYAL",
             best_any[0],
             best_any[1],
-            f"{best_any[0]} için %{best_any[1]:.1f} güven (±%{ci95_half:.1f} MCSE)",
+            f"{best_any[0]} için %{best_any[1]:.1f} güven (±%{ci95_half:.1f} MCSE{tg_extra_note})",
         )
 
     return _ret(
@@ -437,7 +455,7 @@ def evaluate_selective_signal_gate(
         "⚠️ SİNYAL YOK",
         best_any[0],
         best_any[1],
-        f"En yüksek pazar ({best_any[0]}: %{best_any[1]:.1f}) <%78-%88 seçici eşik altında -> Pas",
+        f"En yüksek pazar ({best_any[0]}: %{best_any[1]:.1f}) <%78-%88 seçici eşik altında -> Pas{tg_extra_note}",
     )
 
 
