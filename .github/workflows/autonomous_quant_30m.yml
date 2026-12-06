@@ -62,6 +62,10 @@ jobs:
           NESINE_REPORTS_DIR: ${{ github.workspace }}/cloud_out/reports
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_STRING_SESSION: ${{ secrets.TG_STRING_SESSION }}
+          TG_PRIVATE_GROUPS: ${{ secrets.TG_PRIVATE_GROUPS }}
         run: |
           python github_runner.py
           cp cloud_out/match_history.db.gz match_history.db.gz
