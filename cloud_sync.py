@@ -35,6 +35,7 @@ _REPLACE_TABLES = (
     "referee_profiles",
     "system_rules",
     "veto_teams",
+    "tg_sources",
 )
 
 # Yerel ayarı koruyarak birleştirilen tablolar
@@ -152,6 +153,18 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
     except Exception:
         pass
 
+    # tg_signals (son 600 sinyal)
+    try:
+        tg_cols = [r[1] for r in c.execute("PRAGMA table_info(tg_signals)").fetchall() if r[1] != "id"]
+        tg_rows = [
+            list(r)
+            for r in c.execute(f"SELECT {', '.join(tg_cols)} FROM tg_signals ORDER BY id DESC LIMIT 600").fetchall()
+        ]
+        tables_data["tg_signals"] = {"cols": tg_cols, "rows": list(reversed(tg_rows))}
+        row_counts["tg_signals"] = len(tg_rows)
+    except Exception:
+        pass
+
     # Özet metrikleri oku
     ver_tot = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
     ver_won = int((c.execute("SELECT SUM(CASE WHEN verdict_won=1 THEN 1 ELSE 0 END) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
@@ -159,11 +172,17 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
     em_blk = int((c.execute("SELECT COUNT(*) FROM error_memory_stats WHERE is_blocked=1").fetchone() or [0])[0] or 0)
     aut_tot = int((c.execute("SELECT COUNT(*) FROM sim_autopsy_log").fetchone() or [0])[0] or 0)
     pat_act = int((c.execute("SELECT COUNT(*) FROM sim_error_patterns WHERE is_active=1").fetchone() or [0])[0] or 0)
+    try:
+        tg_act = int((c.execute("SELECT COUNT(*) FROM tg_sources WHERE status='ACTIVE' AND tier != 'BANNED'").fetchone() or [0])[0] or 0)
+        tg_shp = int((c.execute("SELECT COUNT(*) FROM tg_sources WHERE tier='SHARP'").fetchone() or [0])[0] or 0)
+        tg_sig = int((c.execute("SELECT COUNT(*) FROM tg_signals").fetchone() or [0])[0] or 0)
+    except Exception:
+        tg_act, tg_shp, tg_sig = 0, 0, 0
     conn.close()
 
     exported_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     payload = {
-        "schema_ver": 23,
+        "schema_ver": 26,
         "version": REEF_VERSION,
         "exported_at_utc": exported_at,
         "metrics": {
@@ -173,6 +192,9 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
             "error_memory_blocks": em_blk,
             "total_autopsies": aut_tot,
             "active_patterns": pat_act,
+            "tg_active_sources": tg_act,
+            "tg_sharp_sources": tg_shp,
+            "tg_total_signals": tg_sig,
         },
         "tables": tables_data,
     }
@@ -186,7 +208,7 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
 
     bundle_size = os.path.getsize(out_gz_path)
     status_obj = {
-        "schema_ver": 23,
+        "schema_ver": 26,
         "version": REEF_VERSION,
         "exported_at_utc": exported_at,
         "bundle_bytes": bundle_size,
@@ -329,6 +351,47 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
                     to_insert,
                 )
             merged_counts["simulation_logs"] = len(to_insert)
+
+    # tg_signals (PENDING olanları buluttaki WON/LOST/VOID ile güncelle, yenileri ekle)
+    if tables.get("tg_signals") and tables["tg_signals"].get("rows"):
+        tgs = tables["tg_signals"]
+        local_cols = {r[1] for r in c.execute("PRAGMA table_info(tg_signals)").fetchall()}
+        keep_idx = [i for i, col in enumerate(tgs["cols"]) if col in local_cols and col != "id"]
+        use_cols = [tgs["cols"][i] for i in keep_idx]
+        if use_cols and all(k in use_cols for k in ("username", "msg_id", "match_key", "market")):
+            u_pos = use_cols.index("username")
+            m_pos = use_cols.index("msg_id")
+            k_pos = use_cols.index("match_key")
+            mk_pos = use_cols.index("market")
+            st_pos = use_cols.index("status") if "status" in use_cols else -1
+            existing_tg = {
+                (str(r[0]), int(r[1]), str(r[2]), str(r[3])): str(r[4] or "")
+                for r in c.execute("SELECT username, msg_id, match_key, market, status FROM tg_signals").fetchall()
+            }
+            ph = ",".join("?" for _ in use_cols)
+            rows = [[row[i] for i in keep_idx] for row in tgs["rows"]]
+            to_ins_tg = []
+            to_del_tg = []
+            for r in rows:
+                sig_k = (str(r[u_pos]), int(r[m_pos] or 0), str(r[k_pos] or ""), str(r[mk_pos] or ""))
+                c_st = str(r[st_pos] or "") if st_pos >= 0 else ""
+                l_st = existing_tg.get(sig_k)
+                if l_st is None:
+                    to_ins_tg.append(r)
+                elif l_st == "PENDING" and c_st in ("WON", "LOST", "VOID"):
+                    to_del_tg.append(sig_k)
+                    to_ins_tg.append(r)
+            if to_del_tg:
+                c.executemany(
+                    "DELETE FROM tg_signals WHERE username=? AND msg_id=? AND match_key=? AND market=?",
+                    to_del_tg,
+                )
+            if to_ins_tg:
+                c.executemany(
+                    f"INSERT OR IGNORE INTO tg_signals ({', '.join(use_cols)}) VALUES ({ph})",
+                    to_ins_tg,
+                )
+            merged_counts["tg_signals"] = len(to_ins_tg)
 
     exp_at = str(payload.get("exported_at_utc") or "")
     now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
