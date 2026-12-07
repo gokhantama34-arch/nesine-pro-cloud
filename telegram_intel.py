@@ -1733,6 +1733,54 @@ def get_telegram_intel_for_match(brid: str = "", home: str = "", away: str = "",
     return _aggregate_signals_for_match([dict(r) for r in rows])
 
 
+def _compute_sim_tg_alignment(tg_market: str, sim_verdict: str, featured_score: str = "") -> tuple:
+    """
+    Telegram sinyali ile simülasyon kararının uyumunu hesaplar:
+    - EXACT_CONFLUENCE: Birebir aynı pazar
+    - DIRECTION_MATCH: Aynı yön grubu (Ev, Dep, Gol Üst, Gol Alt)
+    - SCORE_COMPAT: Önerilen kesin skor Telegram pazarını sağlıyor
+    - TG_ONLY: Farklı/bağımsız sinyal
+    """
+    tm = str(tg_market or "").strip()
+    sv_raw = str(sim_verdict or "").strip()
+    sv = sv_raw.split(" (")[0].strip() if sv_raw else ""
+    if not tm:
+        return ("TG_ONLY", "📡 TG HABER")
+    if sv and tm == sv:
+        return ("EXACT_CONFLUENCE", "🤝 TAM ÇİFT ONAY")
+
+    home_grp = {"MS 1", "ÇŞ 1X", "1.5 Üst & MS 1", "MS 1 & 1.5 Üst"}
+    away_grp = {"MS 2", "ÇŞ X2", "1.5 Üst & MS 2", "MS 2 & 1.5 Üst"}
+    over_grp = {"1.5 Üst", "2.5 Üst", "3.5 Üst", "KG Var", "İY 0.5 Üst"}
+    under_grp = {"2.5 Alt", "3.5 Alt", "KG Yok"}
+    for grp in (home_grp, away_grp, over_grp, under_grp):
+        if tm in grp and sv in grp:
+            return ("DIRECTION_MATCH", "⚡ YÖN UYUMU")
+
+    fs = str(featured_score or "").strip()
+    if "-" in fs:
+        try:
+            hg_s, ag_s = [int(x.strip()) for x in fs.replace(":", "-").split("-")[:2]]
+            tot = hg_s + ag_s
+            compat = (
+                (tm == "MS 1" and hg_s > ag_s)
+                or (tm == "MS 2" and ag_s > hg_s)
+                or (tm == "MS X" and hg_s == ag_s)
+                or (tm == "ÇŞ 1X" and hg_s >= ag_s)
+                or (tm == "ÇŞ X2" and ag_s >= hg_s)
+                or (tm == "1.5 Üst" and tot >= 2)
+                or (tm == "2.5 Üst" and tot >= 3)
+                or (tm == "2.5 Alt" and tot <= 2)
+                or (tm == "3.5 Alt" and tot <= 3)
+                or (tm == "KG Var" and hg_s > 0 and ag_s > 0)
+            )
+            if compat:
+                return ("SCORE_COMPAT", "✅ SKORLA UYUMLU")
+        except Exception:
+            pass
+    return ("TG_ONLY", "📡 TG SİNYAL")
+
+
 def get_telegram_swarm_summary(conn=None) -> dict:
     """Dashboard ve UI paneli için Telegram Swarm-Intel özeti."""
     if conn is None:
@@ -1805,7 +1853,7 @@ def get_telegram_swarm_summary(conn=None) -> dict:
 
     # Bugün ve sonrası canlı eşleşen Telegram <-> Simülasyon sinyalleri
     today_iso = datetime.date.today().isoformat()
-    live_confluences = [
+    raw_confs = [
         dict(r)
         for r in c.execute(
             """SELECT s.match_date, s.league, s.home_team, s.away_team, s.brid, s.match_key,
@@ -1823,10 +1871,41 @@ def get_telegram_swarm_summary(conn=None) -> dict:
             ORDER BY CASE src.tier WHEN 'SHARP' THEN 0 WHEN 'NEWS' THEN 1 ELSE 2 END,
                      CASE s.signal_type WHEN 'SURPRISE_TIP' THEN 0 WHEN 'SQUAD_NEWS' THEN 1 ELSE 2 END,
                      s.id DESC
-            LIMIT 30""",
+            LIMIT 40""",
             (today_iso,),
         ).fetchall()
     ]
+    align_rank = {"EXACT_CONFLUENCE": 0, "DIRECTION_MATCH": 1, "SCORE_COMPAT": 2, "TG_ONLY": 3}
+    live_confluences = []
+    for cf in raw_confs:
+        acode, alabel = _compute_sim_tg_alignment(cf.get("market", ""), cf.get("sim_verdict", ""), cf.get("featured_score", ""))
+        cf["alignment_code"] = acode
+        cf["alignment_label"] = alabel
+        live_confluences.append(cf)
+    live_confluences.sort(key=lambda x: (align_rank.get(x["alignment_code"], 9), 0 if x["source_tier"] == "SHARP" else 1))
+    live_confluences = live_confluences[:30]
+
+    # Son 20 doğrulanmış Telegram sinyali (WON / LOST karne geçmişi)
+    recent_verified_signals = []
+    for rr in c.execute(
+        """SELECT s.match_date, s.league, s.home_team, s.away_team, s.market, s.signal_type,
+                  s.nesine_odd_at_post, s.raw_odd, s.username, s.status, s.actual_score, s.beat_simulation,
+                  COALESCE(src.tier, 'PROBATION') AS source_tier,
+                  COALESCE(sim.sim_verdict, '') AS sim_verdict,
+                  COALESCE(sim.featured_score, '') AS featured_score,
+                  COALESCE(sim.verdict_won, 0) AS verdict_won
+        FROM tg_signals s
+        LEFT JOIN tg_sources src ON s.username = src.username
+        LEFT JOIN simulation_logs sim ON (s.match_key != '' AND s.match_key = sim.match_key)
+        WHERE s.status IN ('WON', 'LOST')
+        ORDER BY COALESCE(s.verified_at, s.match_date) DESC, s.id DESC
+        LIMIT 20"""
+    ).fetchall():
+        vd = dict(rr)
+        acode, alabel = _compute_sim_tg_alignment(vd.get("market", ""), vd.get("sim_verdict", ""), vd.get("featured_score", ""))
+        vd["alignment_code"] = acode
+        vd["alignment_label"] = alabel
+        recent_verified_signals.append(vd)
 
     last_disc = ""
     try:
@@ -1864,6 +1943,7 @@ def get_telegram_swarm_summary(conn=None) -> dict:
         "top_sources": top_sources,
         "banned_list": banned_list,
         "live_confluences": live_confluences,
+        "recent_verified_signals": recent_verified_signals,
     }
 
 
