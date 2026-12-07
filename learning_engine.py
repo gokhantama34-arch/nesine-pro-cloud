@@ -2153,6 +2153,9 @@ def bulk_record_bulletin_simulations(records: list) -> int:
         tg_cons_mkt = str(rec.get("tg_consensus_market") or "")
         tg_flag_s = str(rec.get("tg_intel_flag") or "")
         tg_json_s = str(rec.get("tg_intel_json") or "")
+        web_cnt_s = int(rec.get("web_intel_count") or 0)
+        web_flag_s = str(rec.get("web_intel_flag") or "")
+        triple_tier_s = str(rec.get("triple_confluence_tier") or "")
         mc_h = float(rec.get("mc_home_pct") or 40.0)
         mc_d = float(rec.get("mc_draw_pct") or 28.0)
         mc_a = float(rec.get("mc_away_pct") or 32.0)
@@ -2173,6 +2176,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
                 cond_s, tail_s, ref_pen, ref_card, ev_flg, hz_con, conf_b,
                 sig_tier, sig_mkt, sig_prob, sig_rsn, knn_s, mcse_v,
                 tg_sig_cnt, tg_cons_mkt, tg_flag_s, tg_json_s,
+                web_cnt_s, web_flag_s, triple_tier_s,
                 mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
                 verd_s, side_s, elite_i, apred_s, apred_s, aodds_f, aodds_f,
                 mkey,
@@ -2188,6 +2192,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
             cond_s, tail_s, ref_pen, ref_card, ev_flg, hz_con, conf_b,
             sig_tier, sig_mkt, sig_prob, sig_rsn, knn_s, mcse_v,
             tg_sig_cnt, tg_cons_mkt, tg_flag_s, tg_json_s,
+            web_cnt_s, web_flag_s, triple_tier_s,
             mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
             verd_s, side_s, "FULL_BULLETIN", elite_i, apred_s, aodds_f,
         ))
@@ -2205,10 +2210,11 @@ def bulk_record_bulletin_simulations(records: list) -> int:
              ev_flag, horizon_consensus, confidence_band,
              signal_tier, signal_market, signal_prob_pct, signal_reason, knn_analog_json, mcse_pct,
              tg_signal_count, tg_consensus_market, tg_intel_flag, tg_intel_json,
+             web_intel_count, web_intel_flag, triple_confluence_tier,
              mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct, mc_under35_pct, mc_btts_pct,
              mc_over15_pct, mc_ht05_pct,
              sim_verdict, predicted_side, source_type, is_elite, analysis_pred, analysis_odds, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
     if to_update:
         c.executemany("""UPDATE simulation_logs
             SET brid = COALESCE(NULLIF(?, ''), brid),
@@ -2234,6 +2240,9 @@ def bulk_record_bulletin_simulations(records: list) -> int:
                 tg_consensus_market = ?,
                 tg_intel_flag = ?,
                 tg_intel_json = ?,
+                web_intel_count = ?,
+                web_intel_flag = ?,
+                triple_confluence_tier = ?,
                 mc_home_pct = ?,
                 mc_draw_pct = ?,
                 mc_away_pct = ?,
@@ -4170,7 +4179,8 @@ def get_simulation_calibration_report(force_refresh: bool = False):
         score_in_top5, exact_score_hit, xg_mae, calibration_note,
         cond_win_scores_json, tail_probs_json, ev_flag, horizon_consensus, confidence_band,
         signal_tier, signal_market, signal_prob_pct, signal_reason, mcse_pct,
-        tg_signal_count, tg_consensus_market, tg_intel_flag
+        tg_signal_count, tg_consensus_market, tg_intel_flag,
+        web_intel_count, web_intel_flag, triple_confluence_tier
         FROM simulation_logs
         WHERE status IN ('VERIFIED', 'PENDING')
         ORDER BY CASE WHEN status='VERIFIED' THEN 0 ELSE 1 END, id DESC LIMIT 40""")
@@ -4194,7 +4204,7 @@ def get_simulation_calibration_report(force_refresh: bool = False):
         tot_aut = c.execute("SELECT COUNT(*) FROM sim_autopsy_log").fetchone()[0] or 0
         rec_aut = [dict(r) for r in c.execute("""
             SELECT match_date, league, home_team, away_team, sim_verdict, featured_score,
-                   actual_score, error_type, severity, root_cause, corrective_action, tg_intel_note
+                   actual_score, error_type, severity, root_cause, corrective_action, tg_intel_note, web_intel_note
             FROM sim_autopsy_log ORDER BY id DESC LIMIT 12
         """).fetchall()]
         top_pat = [dict(r) for r in c.execute("""
@@ -4253,6 +4263,13 @@ def get_simulation_calibration_report(force_refresh: bool = False):
     except Exception:
         tg_summary = {"ok": False, "active_sources": 0, "sharp_sources": 0, "total_signals": 0}
 
+    web_summary = {}
+    try:
+        from web_intel import get_web_intel_swarm_summary
+        web_summary = get_web_intel_swarm_summary()
+    except Exception:
+        web_summary = {"ok": False, "active_sources": 0, "total_signals": 0, "crisis_alerts": 0}
+
     res_obj = {
         "calibration": cal_dict,
         "full_bulletin_stats": full_bulletin_stats,
@@ -4266,6 +4283,7 @@ def get_simulation_calibration_report(force_refresh: bool = False):
         "ademp_audit": ademp_audit,
         "strategy_presets": strategy_presets,
         "telegram_intel": tg_summary,
+        "web_intel": web_summary,
         "top_pi_ratings": top_pi,
         "top_state_space_teams": top_ss,
         "top_league_calibrations": top_league_cal,
