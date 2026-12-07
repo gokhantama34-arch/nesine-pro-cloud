@@ -1468,7 +1468,16 @@ def evolve_smart_rule_from_loss(conn, pred_row, actual_score: str, final_reason:
 # =========================================================================
 # 4. BELLEK ÖNBELLEKLİ AKILLI ÖĞRENME İÇGÖRÜLERİ (`analyze_match` İÇİN)
 # =========================================================================
+_SIM_REPORT_CACHE = {"ts": 0.0, "data": None}
+
+
+def invalidate_sim_report_cache():
+    _SIM_REPORT_CACHE["ts"] = 0.0
+    _SIM_REPORT_CACHE["data"] = None
+
+
 def refresh_learning_snapshot():
+    invalidate_sim_report_cache()
     conn = get_conn()
     c = conn.cursor()
 
@@ -4049,7 +4058,14 @@ def run_strategy_backtest(
     return main_res
 
 
-def get_simulation_calibration_report():
+def get_simulation_calibration_report(force_refresh: bool = False):
+    now_ts = time.time()
+    if (
+        not force_refresh
+        and _SIM_REPORT_CACHE.get("data") is not None
+        and (now_ts - float(_SIM_REPORT_CACHE.get("ts") or 0.0)) < 30.0
+    ):
+        return _SIM_REPORT_CACHE["data"]
     conn = get_conn()
     c = conn.cursor()
     c.execute("SELECT * FROM sim_calibration WHERE scope_key='GLOBAL'")
@@ -4237,7 +4253,7 @@ def get_simulation_calibration_report():
     except Exception:
         tg_summary = {"ok": False, "active_sources": 0, "sharp_sources": 0, "total_signals": 0}
 
-    return {
+    res_obj = {
         "calibration": cal_dict,
         "full_bulletin_stats": full_bulletin_stats,
         "calibration_curve": cal_curve,
@@ -4255,6 +4271,9 @@ def get_simulation_calibration_report():
         "top_league_calibrations": top_league_cal,
         "recent_simulations": logs,
     }
+    _SIM_REPORT_CACHE["ts"] = time.time()
+    _SIM_REPORT_CACHE["data"] = res_obj
+    return res_obj
 
 
 # =========================================================================
