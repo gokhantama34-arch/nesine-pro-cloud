@@ -312,6 +312,7 @@ def evaluate_selective_signal_gate(
     knn_analog: dict = None,
     runs: int = 3000,
     tg_intel: dict = None,
+    web_intel: dict = None,
 ) -> dict:
     """
     v26.0 Seçici Tahmin / Çekimserlik Kapısı (Skoor APEX + Conformal Abstention + ADEMP/MCSE + Telegram Swarm-Intel):
@@ -386,7 +387,23 @@ def evaluate_selective_signal_gate(
     elif tg.get("surprise_tips"):
         tg_flag = "SURPRISE_CONFLUENCE"
 
-    def _ret(tier, badge, mkt, prob_v, reason_txt, flag_override=None):
+    wi = web_intel or {}
+    web_flag = ""
+    if wi.get("has_media_injury_shock"):
+        web_flag = "MEDIA_INJURY_SHOCK"
+    elif wi.get("has_rotation_crisis"):
+        web_flag = "ROTATION_CRISIS"
+    elif (
+        wi.get("pundit_consensus_market") == best_safe[0]
+        or wi.get("editor_market") == best_safe[0]
+    ) and best_safe[0]:
+        web_flag = "WEB_CONFLUENCE"
+        if tg_flag == "SHARP_CONFLUENCE":
+            tg_extra_note += " • 👑 TRIPLE ONAY (SİM+TG+MEDYA/EDİTÖR)"
+        elif not tg_extra_note:
+            tg_extra_note += f" • 🌐 Medya/Editör Onayı ({wi.get('pundit_consensus_market') or wi.get('editor_market')})"
+
+    def _ret(tier, badge, mkt, prob_v, reason_txt, flag_override=None, web_override=None):
         return {
             "tier": tier,
             "badge": badge,
@@ -399,11 +416,14 @@ def evaluate_selective_signal_gate(
             "divergence_note": div_note,
             "checked_markets": len(open_cands),
             "tg_intel_flag": tg_flag if flag_override is None else flag_override,
+            "web_intel_flag": web_flag if web_override is None else web_override,
         }
 
     # Sert eleme / Pas kapısı
     if tg.get("has_squad_news_shock"):
         return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], "Telegram İstihbarat Uyarısı: Kadro/Sakatlık şoku tespit edildi -> Pas", "NEWS_SHOCK")
+    if wi.get("has_media_injury_shock"):
+        return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], "Web/Medya İstihbarat Uyarısı: Kritik sakatlık/kadro şoku tespit edildi -> Pas", web_override="MEDIA_INJURY_SHOCK")
     if is_cup:
         return _ret("NO_SIGNAL", "⚠️ SİNYAL YOK", best_safe[0], best_safe[1], "Kupa maçı (rotasyon ve sürpriz varyansı yüksek -> Pas)")
     if horizon_status == "PASS_CONFLICT":
@@ -420,7 +440,8 @@ def evaluate_selective_signal_gate(
     knn_ok_apex = (knn_n < 30) or (knn_hit_safe >= 78.0)
 
     # APEX_90 (%90+ seçici bant — 2.658 maçta %89.2–%91.7 bandı)
-    apex_thr = (88.0 if is_elite else 90.0) + (1.5 if tg_flag == "CROWD_TRAP" else 0.0)
+    rot_fren = 1.5 if web_flag == "ROTATION_CRISIS" else 0.0
+    apex_thr = (88.0 if is_elite else 90.0) + (1.5 if tg_flag == "CROWD_TRAP" else 0.0) + rot_fren
     lg_ok_apex = (league_verified_n < 8) or (league_verified_acc is None) or (float(league_verified_acc) >= 68.0)
     if (
         best_safe[1] >= apex_thr
