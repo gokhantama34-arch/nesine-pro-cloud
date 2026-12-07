@@ -1096,14 +1096,15 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
             aut_res = run_simulation_postmortem_autopsy(conn)
             try:
                 tg_ver = verify_telegram_signals_and_update_sources(evaluate_score_vs_prediction, conn)
-            except Exception:
+            except Exception as e_tg:
+                print(f"[TG_VERIFY_ERR] {e_tg}")
                 tg_ver = {}
             em_res = rebuild_error_memory(conn)
             ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
             conn.commit()
             conn.close()
-        except Exception:
-            pass
+        except Exception as e_cyc:
+            print(f"[AUTOPSY_POST_ERR] {e_cyc}")
 
         try:
             from learning_engine import refresh_learning_snapshot
@@ -1335,6 +1336,13 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
     except Exception:
         drops_map = {}
 
+    try:
+        tg_bul_map = build_telegram_intel_map_for_bulletin(raw_matches)
+    except Exception:
+        tg_bul_map = {}
+    _empty_tg_intel = {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
+    today_iso_bul = datetime.date.today().isoformat()
+
     out = []
     seen_keys = set()
     for m in raw_matches:
@@ -1356,7 +1364,16 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
             if c_key in pop_map:
                 m_with_drop["is_nesine_popular"] = True
                 m_with_drop["popular_info"] = pop_map[c_key]
-        analysis = analyze_match(m_with_drop, veto_map=veto_map, sr_bundle=cached_sr)
+        b_id_str = str(m.get("brid") or "")
+        tg_m = tg_bul_map.get(f"brid:{b_id_str}") if (b_id_str and f"brid:{b_id_str}" in tg_bul_map) else None
+        if tg_m is None and tg_bul_map:
+            _, hk_b = canonical_team_tokens(m.get("home") or "")
+            _, ak_b = canonical_team_tokens(m.get("away") or "")
+            dt_b = str(m.get("match_date") or today_iso_bul)[:10]
+            tg_m = tg_bul_map.get(f"key:{dt_b}__{hk_b}__{ak_b}")
+        if tg_m is None:
+            tg_m = _empty_tg_intel
+        analysis = analyze_match(m_with_drop, veto_map=veto_map, sr_bundle=cached_sr, tg_intel=tg_m)
         if analysis["is_veto"] and not include_veto:
             continue
 
@@ -1760,7 +1777,7 @@ def synthesize_match_intelligence(home, away, league, rates, o1, ox, o2, u25, o2
     }
 
 
-def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=None, sr_bundle=None):
+def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=None, sr_bundle=None, tg_intel=None):
     """
     104 Kural Karar Motoru.
     Hem canlı bülten/Sportradar/ESPN/Transfermarkt verisini hem de detaylı parametreleri analiz eder.
@@ -2568,15 +2585,18 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
     cand_probs_an.setdefault("ÇŞ 1X", round(cal_1x2_pb.get("p1", 40.0) + cal_1x2_pb.get("px", 28.0), 1))
     cand_probs_an.setdefault("ÇŞ X2", round(cal_1x2_pb.get("p2", 32.0) + cal_1x2_pb.get("px", 28.0), 1))
     blk_an = [c_it["market"] for c_it in (quant.get("all_candidates") or []) if isinstance(c_it, dict) and c_it.get("error_blocked")]
-    try:
-        tg_an = get_telegram_intel_for_match(
-            brid=str(m.get("brid") or ""),
-            home=home,
-            away=away,
-            match_date=str(m.get("match_date") or "")[:10],
-        )
-    except Exception:
-        tg_an = {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
+    if tg_intel is not None:
+        tg_an = tg_intel
+    else:
+        try:
+            tg_an = get_telegram_intel_for_match(
+                brid=str(m.get("brid") or ""),
+                home=home,
+                away=away,
+                match_date=str(m.get("match_date") or "")[:10],
+            )
+        except Exception:
+            tg_an = {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
     sel_sig_an = evaluate_selective_signal_gate(
         cand_probs_an,
         is_cup=is_cup_competition(league),
