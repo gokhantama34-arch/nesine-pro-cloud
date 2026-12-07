@@ -453,7 +453,8 @@ def discover_public_telegram_channels(max_new: int = 60, queries=None, conn=None
     Açık arama motorları (DuckDuckGo + Lyzem) ve mevcut mesajlardaki çapraz @mention
     bağlantıları üzerinden aktif futbol tahmin/istihbarat kanallarını keşfeder.
     """
-    init_db()
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -836,7 +837,8 @@ def poll_active_telegram_channels(max_channels: int = 45, conn=None) -> dict:
     Aktif ve yasaksız Telegram kanallarını `last_polled_at ASC` sırasıyla tarar,
     yeni/güncel mesajları ve silinme/düzenleme ihlallerini kaydeder.
     """
-    init_db()
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -1070,7 +1072,8 @@ def extract_signals_from_messages(messages_batch: list, bulletin_matches: list, 
     Telegram mesajlarını canlı Nesine bültenindeki maçlarla eşleştirir,
     pazar/oran/haber/sürpriz sınıflandırması yapıp `tg_signals` tablosuna yazar.
     """
-    init_db()
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -1253,7 +1256,8 @@ def verify_telegram_signals_and_update_sources(evaluate_score_fn, conn=None) -> 
       `league_specialties_json` ve `tier` (`BANNED`, `SHARP`, `NEWS`, `PUBLIC_CROWD`, `PROBATION`)
       sınıfını yeniden hesaplar.
     """
-    init_db()
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -1629,7 +1633,8 @@ def build_telegram_intel_map_for_bulletin(bulletin_matches: list, conn=None) -> 
     """
     if not bulletin_matches:
         return {}
-    init_db()
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -1677,7 +1682,8 @@ def build_telegram_intel_map_for_bulletin(bulletin_matches: list, conn=None) -> 
 
 def get_telegram_intel_for_match(brid: str = "", home: str = "", away: str = "", match_date: str = "", conn=None) -> dict:
     """Tek maç için Telegram Swarm-Intel özetini döndürür."""
-    init_db()
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -1729,7 +1735,8 @@ def get_telegram_intel_for_match(brid: str = "", home: str = "", away: str = "",
 
 def get_telegram_swarm_summary(conn=None) -> dict:
     """Dashboard ve UI paneli için Telegram Swarm-Intel özeti."""
-    init_db()
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -1866,7 +1873,8 @@ def purge_promo_channels(conn=None) -> int:
     mesajlarında >= 2 `_CASINO_PROMO_KEYWORDS` geçen kanalları) `tg_sources`,
     `tg_messages_raw` ve `tg_signals` tablolarından temizler.
     """
-    init_db()
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
