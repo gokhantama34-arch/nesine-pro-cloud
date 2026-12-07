@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import datetime
+import threading
 
 USER_HOME = os.path.expanduser("~")
 WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -9,7 +10,10 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v26.0 Swarm-Intel — Telegram İstihbarat Ağı + Apex-90 + KNN Oran-Matik + ADEMP/MCSE"
+REEF_VERSION = "Reef Harness v26.1 Fast-Boot Swarm-Intel — Telegram İstihbarat Ağı + Apex-90 + ADEMP/MCSE"
+
+_INITIALIZED_DB_PATHS = set()
+_INIT_LOCK = threading.Lock()
 
 DEFAULT_ELITE_LEAGUES = [
     'turkiye super lig', 'süper lig', 'turkiye 1. lig', 'ingiltere premier', 'premier league', 'championship',
@@ -254,7 +258,18 @@ def _ensure_column(cursor, table_name, col_name, col_def):
         cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
 
 
-def init_db():
+def init_db(force: bool = False):
+    db_abs = os.path.abspath(DB_PATH)
+    if not force and db_abs in _INITIALIZED_DB_PATHS and os.path.exists(DB_PATH):
+        return
+    with _INIT_LOCK:
+        if not force and db_abs in _INITIALIZED_DB_PATHS and os.path.exists(DB_PATH):
+            return
+        _init_db_impl()
+        _INITIALIZED_DB_PATHS.add(db_abs)
+
+
+def _init_db_impl():
     os.makedirs(OBSIDIAN_MAIN_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
