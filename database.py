@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v26.1 Fast-Boot Swarm-Intel — Telegram İstihbarat Ağı + Apex-90 + ADEMP/MCSE"
+REEF_VERSION = "Reef Harness v27.0 Triple-Intel — Sim + Telegram + Web/Medya/Editör + Fast-Boot + ADEMP"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -814,6 +814,57 @@ def _init_db_impl():
     c.execute("CREATE INDEX IF NOT EXISTS idx_tg_signals_match_date ON tg_signals(match_date)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_tg_messages_user ON tg_messages_raw(username, msg_id)")
 
+    # v27.0 Web, Spor Medyası, Köşe Yazarı, Forum & Resmi Editör İstihbaratı Tabloları
+    c.execute("""CREATE TABLE IF NOT EXISTS web_intel_sources (
+        source_key TEXT PRIMARY KEY,
+        name TEXT DEFAULT '',
+        category TEXT DEFAULT 'MEDIA_RSS',
+        feed_url TEXT DEFAULT '',
+        lang TEXT DEFAULT 'tr',
+        status TEXT DEFAULT 'ACTIVE',
+        total_items INTEGER DEFAULT 0,
+        matched_signals INTEGER DEFAULT 0,
+        verified_picks INTEGER DEFAULT 0,
+        wins INTEGER DEFAULT 0,
+        losses INTEGER DEFAULT 0,
+        hit_rate_pct REAL DEFAULT 0.0,
+        flat_roi_pct REAL DEFAULT 0.0,
+        last_polled_at TEXT DEFAULT '',
+        last_error TEXT DEFAULT '',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS web_intel_signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_key TEXT NOT NULL,
+        source_name TEXT DEFAULT '',
+        source_category TEXT DEFAULT 'MEDIA_RSS',
+        item_hash TEXT NOT NULL,
+        brid TEXT DEFAULT '',
+        match_key TEXT DEFAULT '',
+        match_date TEXT DEFAULT '',
+        league TEXT DEFAULT '',
+        home_team TEXT DEFAULT '',
+        away_team TEXT DEFAULT '',
+        category TEXT DEFAULT 'NEWS',
+        market TEXT DEFAULT '',
+        nesine_odd_at_post REAL DEFAULT 0.0,
+        title TEXT DEFAULT '',
+        url TEXT DEFAULT '',
+        snippet TEXT DEFAULT '',
+        sentiment_score REAL DEFAULT 0.0,
+        confidence_weight REAL DEFAULT 1.0,
+        status TEXT DEFAULT 'PENDING',
+        actual_score TEXT DEFAULT '',
+        beat_simulation INTEGER DEFAULT 0,
+        published_at TEXT DEFAULT '',
+        verified_at TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(source_key, item_hash, match_key, category)
+    )""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_web_signals_brid ON web_intel_signals(brid)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_web_signals_date ON web_intel_signals(match_date)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_web_signals_status ON web_intel_signals(status)")
+
     # v19.0 Lig-Bazlı MLE Dixon-Coles rho, Ev Avantajı, İY Gol Payı ve Overdispersion (Kappa)
     for col_nm, col_def in (
         ("dc_rho", "REAL DEFAULT -0.085"),
@@ -842,9 +893,13 @@ def _init_db_impl():
         ("tg_consensus_market", "TEXT DEFAULT ''"),
         ("tg_intel_flag", "TEXT DEFAULT ''"),
         ("tg_intel_json", "TEXT DEFAULT ''"),
+        ("web_intel_count", "INTEGER DEFAULT 0"),
+        ("web_intel_flag", "TEXT DEFAULT ''"),
+        ("triple_confluence_tier", "TEXT DEFAULT ''"),
     ):
         _ensure_column(c, "simulation_logs", col_nm, col_def)
     _ensure_column(c, "sim_autopsy_log", "tg_intel_note", "TEXT DEFAULT ''")
+    _ensure_column(c, "sim_autopsy_log", "web_intel_note", "TEXT DEFAULT ''")
     for col_nm, col_def in (
         ("ev_pct", "REAL DEFAULT 0.0"),
         ("ev_flag", "TEXT DEFAULT ''"),
