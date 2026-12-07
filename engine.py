@@ -80,6 +80,34 @@ except Exception:
         return {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
     def get_telegram_swarm_summary(*args, **kwargs):
         return {"ok": False, "active_sources": 0, "sharp_sources": 0, "total_signals": 0}
+try:
+    from web_intel import (
+        poll_web_intel_feeds,
+        verify_web_intel_signals_and_update_sources,
+        build_web_intel_map_for_bulletin,
+        get_web_intel_for_match,
+        fetch_instant_deep_web_intel,
+        compute_triple_confluence,
+        get_web_intel_swarm_summary,
+        _empty_web_intel,
+    )
+except Exception:
+    def poll_web_intel_feeds(*args, **kwargs):
+        return {"ok": False}
+    def verify_web_intel_signals_and_update_sources(*args, **kwargs):
+        return {"ok": False, "verified_now": 0}
+    def build_web_intel_map_for_bulletin(*args, **kwargs):
+        return {}
+    def get_web_intel_for_match(*args, **kwargs):
+        return {"total_signals": 0, "has_media_injury_shock": False, "has_rotation_crisis": False, "top_items": []}
+    def fetch_instant_deep_web_intel(*args, **kwargs):
+        return []
+    def compute_triple_confluence(*args, **kwargs):
+        return {"tier": "NONE", "badge": "", "score_3": 1, "crisis": False}
+    def get_web_intel_swarm_summary(*args, **kwargs):
+        return {"ok": False, "active_sources": 0, "total_signals": 0, "crisis_alerts": 0}
+    def _empty_web_intel():
+        return {"total_signals": 0, "has_media_injury_shock": False, "has_rotation_crisis": False, "top_items": []}
 
 _BULLETIN_CACHE = {
     "timestamp": 0.0,
@@ -855,6 +883,10 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
         tg_map = build_telegram_intel_map_for_bulletin(eligible_matches)
     except Exception:
         tg_map = {}
+    try:
+        web_map = build_web_intel_map_for_bulletin(eligible_matches)
+    except Exception:
+        web_map = {}
     for m, emeta, sim_o in zip(eligible_matches, eligible_meta, sim_outputs):
         an = m.get("analysis") or {}
         pb04 = an.get("playbook04") or {}
@@ -862,12 +894,12 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
         lg_str = str(m.get("league") or "")
         lg_acc, lg_n = lg_acc_map.get(lg_str.lower(), (None, 0))
         brid_k = str(m.get("brid") or "")
-        tg_m = tg_map.get(f"brid:{brid_k}") if (brid_k and f"brid:{brid_k}" in tg_map) else None
-        if tg_m is None:
-            _, hk_tg = canonical_team_tokens(m.get("home") or "")
-            _, ak_tg = canonical_team_tokens(m.get("away") or "")
-            dt_tg = str(m.get("match_date") or today_iso)[:10]
-            tg_m = tg_map.get(f"key:{dt_tg}__{hk_tg}__{ak_tg}")
+        _, hk_tg = canonical_team_tokens(m.get("home") or "")
+        _, ak_tg = canonical_team_tokens(m.get("away") or "")
+        dt_tg = str(m.get("match_date") or today_iso)[:10]
+        mkey_tg = f"key:{dt_tg}__{hk_tg}__{ak_tg}"
+        tg_m = tg_map.get(f"brid:{brid_k}") if (brid_k and f"brid:{brid_k}" in tg_map) else tg_map.get(mkey_tg)
+        web_m = web_map.get(f"brid:{brid_k}") if (brid_k and f"brid:{brid_k}" in web_map) else web_map.get(mkey_tg)
         try:
             knn_a = query_similar_matches_knn(
                 sim_o.get("mc_home_pct", 40.0), sim_o.get("mc_draw_pct", 28.0),
@@ -891,7 +923,9 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             knn_analog=knn_a,
             runs=runs_per_match,
             tg_intel=tg_m,
+            web_intel=web_m,
         )
+        triple_c = compute_triple_confluence(sim_o.get("sim_verdict"), sim_o.get("featured_score"), tg_m, web_m)
         if sig_o["tier"] == "APEX_90":
             apex90_cnt += 1
         elif sig_o["tier"] == "STRONG_SIGNAL":
@@ -900,9 +934,15 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
         sim_o["selective_signal"] = sig_o
         if tg_m:
             sim_o["telegram_intel"] = tg_m
+        if web_m:
+            sim_o["web_intel"] = web_m
+        sim_o["triple_confluence"] = triple_c
         tg_sig_cnt = int((tg_m or {}).get("total_signals") or 0)
         tg_cons_mkt = str((tg_m or {}).get("sharp_consensus_market") or (tg_m or {}).get("consensus_market") or "")
         tg_flag_s = str(sig_o.get("tg_intel_flag") or "")
+        web_cnt_s = int((web_m or {}).get("total_signals") or 0)
+        web_flag_s = str(sig_o.get("web_intel_flag") or (web_m or {}).get("web_intel_flag") or "")
+        triple_tier_s = str(triple_c.get("tier") or "")
         tg_json_s = json.dumps({
             "total_signals": tg_sig_cnt,
             "consensus_market": tg_cons_mkt,
@@ -935,6 +975,9 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             "tg_consensus_market": tg_cons_mkt,
             "tg_intel_flag": tg_flag_s,
             "tg_intel_json": tg_json_s,
+            "web_intel_count": web_cnt_s,
+            "web_intel_flag": web_flag_s,
+            "triple_confluence_tier": triple_tier_s,
             **sim_o,
         })
 
@@ -1070,6 +1113,12 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
         except Exception:
             tg_cycle = {}
 
+        web_cycle = {}
+        try:
+            web_cycle = poll_web_intel_feeds(all_matches)
+        except Exception:
+            web_cycle = {}
+
         today_iso = datetime.date.today().isoformat()
         miss_today = [
             m["brid"] for m in all_matches
@@ -1091,6 +1140,7 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
         em_res = {}
         ml_ret = {}
         tg_ver = {}
+        web_ver = {}
         try:
             conn = get_conn()
             aut_res = run_simulation_postmortem_autopsy(conn)
@@ -1099,6 +1149,11 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
             except Exception as e_tg:
                 print(f"[TG_VERIFY_ERR] {e_tg}")
                 tg_ver = {}
+            try:
+                web_ver = verify_web_intel_signals_and_update_sources(evaluate_score_vs_prediction, conn)
+            except Exception as e_web:
+                print(f"[WEB_VERIFY_ERR] {e_web}")
+                web_ver = {}
             em_res = rebuild_error_memory(conn)
             ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
             conn.commit()
@@ -1136,6 +1191,7 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
         real_new_lrn = max(int(lrn_rep.get("newly_learned_matches") or 0), max(0, lrn_after - lrn_before))
 
         tg_rep = (tg_cycle.get("summary") or rep.get("telegram_intel") or {})
+        web_rep = rep.get("web_intel") or {}
         summary = {
             "ok": True,
             "ran_at_utc": now_utc,
@@ -1161,6 +1217,10 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
             "tg_matched_signals": int(tg_cycle.get("signals_inserted") or 0),
             "tg_verified_now": int(tg_ver.get("verified_now") or 0),
             "tg_news_shocks": int(tg_cycle.get("news_inserted") or 0),
+            "web_active_sources": int(web_cycle.get("feeds_ok") or web_rep.get("active_sources") or 0),
+            "web_matched_signals": int(web_cycle.get("signals_inserted") or 0) + int(web_cycle.get("editor_signals_inserted") or 0),
+            "web_crisis_alerts": int(web_cycle.get("crisis_alerts_inserted") or web_rep.get("crisis_alerts") or 0),
+            "web_verified_now": int(web_ver.get("verified_now") or 0),
         }
 
         if send_telegram and os.environ.get("NESINE_DRY_NO_TELEGRAM") != "1":
@@ -1170,11 +1230,12 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
                 for x in top_lessons
             ) or "• Yeni kritik hata yok"
             tg_msg = (
-                f"🤖 *NESİNE PRO v26.0 — 30 DK OTONOM DÖNGÜ*\n"
+                f"🤖 *NESİNE PRO v27.0 — 30 DK OTONOM DÖNGÜ*\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📡 *Bülten:* {summary['simulated_count']} maç simüle (+{summary['newly_captured']} yeni)\n"
                 f"💎 *%90+ Seçici Sinyal:* {summary['apex90_count']} maç (Güçlü: {summary['strong_signal_count']})\n"
                 f"🛰️ *Telegram Ağı:* {summary['tg_active_sources']} kanal ({summary['tg_sharp_sources']} Sharp) • +{summary['tg_matched_signals']} sinyal • +{summary['tg_verified_now']} doğrulama\n"
+                f"🌐 *Web/Medya/Editör:* {summary['web_active_sources']} kaynak • +{summary['web_matched_signals']} sinyal • {summary['web_crisis_alerts']} kriz • +{summary['web_verified_now']} doğrulama\n"
                 f"🔎 *Doğrulama:* +{summary['newly_verified']} sim • +{summary['newly_learned_matches']} arşiv maçı\n"
                 f"📊 *Genel Karne:* {summary['total_verified']} doğrulanmış • *%{summary['verdict_acc_pct']}* Karar • "
                 f"Top5 *%{summary['top5_hit_pct']}* • Tam Skor *%{summary['exact_hit_pct']}*\n"
@@ -1340,7 +1401,12 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
         tg_bul_map = build_telegram_intel_map_for_bulletin(raw_matches)
     except Exception:
         tg_bul_map = {}
+    try:
+        web_bul_map = build_web_intel_map_for_bulletin(raw_matches)
+    except Exception:
+        web_bul_map = {}
     _empty_tg_intel = {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
+    _empty_web_obj = _empty_web_intel()
     today_iso_bul = datetime.date.today().isoformat()
 
     out = []
@@ -1365,15 +1431,17 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
                 m_with_drop["is_nesine_popular"] = True
                 m_with_drop["popular_info"] = pop_map[c_key]
         b_id_str = str(m.get("brid") or "")
-        tg_m = tg_bul_map.get(f"brid:{b_id_str}") if (b_id_str and f"brid:{b_id_str}" in tg_bul_map) else None
-        if tg_m is None and tg_bul_map:
-            _, hk_b = canonical_team_tokens(m.get("home") or "")
-            _, ak_b = canonical_team_tokens(m.get("away") or "")
-            dt_b = str(m.get("match_date") or today_iso_bul)[:10]
-            tg_m = tg_bul_map.get(f"key:{dt_b}__{hk_b}__{ak_b}")
+        _, hk_b = canonical_team_tokens(m.get("home") or "")
+        _, ak_b = canonical_team_tokens(m.get("away") or "")
+        dt_b = str(m.get("match_date") or today_iso_bul)[:10]
+        mkey_b = f"key:{dt_b}__{hk_b}__{ak_b}"
+        tg_m = tg_bul_map.get(f"brid:{b_id_str}") if (b_id_str and f"brid:{b_id_str}" in tg_bul_map) else tg_bul_map.get(mkey_b)
         if tg_m is None:
             tg_m = _empty_tg_intel
-        analysis = analyze_match(m_with_drop, veto_map=veto_map, sr_bundle=cached_sr, tg_intel=tg_m)
+        web_m = web_bul_map.get(f"brid:{b_id_str}") if (b_id_str and f"brid:{b_id_str}" in web_bul_map) else web_bul_map.get(mkey_b)
+        if web_m is None:
+            web_m = _empty_web_obj
+        analysis = analyze_match(m_with_drop, veto_map=veto_map, sr_bundle=cached_sr, tg_intel=tg_m, web_intel=web_m)
         if analysis["is_veto"] and not include_veto:
             continue
 
@@ -1777,7 +1845,7 @@ def synthesize_match_intelligence(home, away, league, rates, o1, ox, o2, u25, o2
     }
 
 
-def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=None, sr_bundle=None, tg_intel=None):
+def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=None, sr_bundle=None, tg_intel=None, web_intel=None):
     """
     104 Kural Karar Motoru.
     Hem canlı bülten/Sportradar/ESPN/Transfermarkt verisini hem de detaylı parametreleri analiz eder.
@@ -2597,6 +2665,20 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
             )
         except Exception:
             tg_an = {"total_signals": 0, "has_squad_news_shock": False, "top_signals": [], "surprise_tips": []}
+    if web_intel is not None:
+        web_an = web_intel
+    else:
+        ed_fb = quant.get("editor_consensus") or (m.get("editor_consensus") or {})
+        web_an = _empty_web_intel()
+        if isinstance(ed_fb, dict) and int(ed_fb.get("top_votes") or 0) >= 2 and ed_fb.get("top_market"):
+            web_an["editor_votes"] = int(ed_fb.get("top_votes") or 0)
+            web_an["editor_market"] = str(ed_fb.get("top_market") or "")
+            web_an["pundit_consensus_market"] = web_an["editor_market"]
+            web_an["pundit_consensus_count"] = 1
+            web_an["pundit_count"] = 1
+            web_an["total_signals"] = 1
+            web_an["web_intel_flag"] = "WEB_CONFLUENCE"
+
     sel_sig_an = evaluate_selective_signal_gate(
         cand_probs_an,
         is_cup=is_cup_competition(league),
@@ -2611,7 +2693,9 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         knn_analog=knn_an,
         runs=3000,
         tg_intel=tg_an,
+        web_intel=web_an,
     )
+    triple_an = compute_triple_confluence(pred, "", tg_an, web_an, pred_fallback=pred)
 
     # Tekrarlı kuralları temizle
     unique_triggered = []
@@ -2632,6 +2716,8 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "referee": quant.get("referee") or {},
         "news_signals": quant.get("news_signals") or {},
         "telegram_intel": tg_an,
+        "web_intel": web_an,
+        "triple_confluence": triple_an,
         "tier_label": tier_info["tier_label"],
         "rule_id": rule_id,
         "rule_code": f"KURAL-{rule_id:02d}",
@@ -2888,6 +2974,8 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
     banko_fallback = []
     for m in qualified:
         if (m["analysis"].get("telegram_intel") or {}).get("has_squad_news_shock"):
+            continue
+        if (m["analysis"].get("web_intel") or {}).get("has_media_injury_shock"):
             continue
         qs = (m["analysis"].get("intelligence") or {}).get("quant_summary") or {}
         cands_k1 = []
@@ -3332,6 +3420,14 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                     if (an.get("telegram_intel") or {}).get("total_signals", 0) > 0
                     else ""
                 ),
+                "web_intel_note": (
+                    f"🌐 Medya/Editör ({(an.get('web_intel') or {}).get('total_signals', 0)}"
+                    + (f" • {(an.get('web_intel') or {}).get('pundit_consensus_market') or (an.get('web_intel') or {}).get('editor_market')}" if ((an.get("web_intel") or {}).get("pundit_consensus_market") or (an.get("web_intel") or {}).get("editor_market")) else "")
+                    + ")"
+                    if (an.get("web_intel") or {}).get("total_signals", 0) > 0
+                    else ""
+                ),
+                "triple_badge": (an.get("triple_confluence") or {}).get("badge") or "",
             })
             if save_to_db:
                 mid = f"{m_date}_{m['code']}_Q{cno}"
@@ -4378,6 +4474,30 @@ def simulate_match_engine(payload):
             "text": f"📡 Telegram İstihbarat Ağı: {tg_sim['total_signals']} kanal sinyali (Ağırlık: {tg_cons_lbl}{tg_warn})."
         })
 
+    try:
+        web_sim = get_web_intel_for_match(
+            brid=str(brid or ""),
+            home=home,
+            away=away,
+            match_date=str(payload.get("match_date") or "")[:10],
+            editor_consensus=ed_info,
+        )
+        if payload.get("deep_web_intel", True) and not payload.get("skip_log"):
+            web_sim["live_headlines"] = fetch_instant_deep_web_intel(home, away, league, timeout=3.5)
+    except Exception:
+        web_sim = _empty_web_intel()
+
+    if web_sim.get("total_signals", 0) > 0 or web_sim.get("live_headlines"):
+        web_lbl = web_sim.get("pundit_consensus_market") or web_sim.get("editor_market") or "Medya/Forum Akışı"
+        web_warn = " 🚨 SAKATLIK/KADRO KRİZİ!" if web_sim.get("has_media_injury_shock") else ""
+        timeline.append({
+            "minute": 5,
+            "type": "WEB_INTEL",
+            "side": "BOTH",
+            "score": "0-0",
+            "text": f"🌐 Web/Medya/Editör İstihbaratı: {web_sim.get('total_signals', 0)} kayıt + {len(web_sim.get('live_headlines') or [])} canlı başlık ({web_lbl}{web_warn})."
+        })
+
     # Kullanıcının İlk 11 üzerinde manuel seçtiği sakat / yorgun oyuncu etkileri
     for p in home_lineup:
         if p["status"] in ("INJURED", "SUSPENDED", "MINOR_INJ"):
@@ -4580,7 +4700,9 @@ def simulate_match_engine(payload):
         knn_analog=knn_sim,
         runs=mc_runs,
         tg_intel=tg_sim,
+        web_intel=web_sim,
     )
+    triple_sim = compute_triple_confluence(sim_verdict, f"{cur_h}-{cur_a}", tg_sim, web_sim)
 
     result_dict = {
         "ok": True,
@@ -4627,6 +4749,8 @@ def simulate_match_engine(payload):
         "knn_analog": knn_sim,
         "selective_signal": sel_sim,
         "telegram_intel": tg_sim,
+        "web_intel": web_sim,
+        "triple_confluence": triple_sim,
         "disclaimer": PLAYBOOK04_DISCLAIMER,
         "active_temperature": active_temp,
         "calibration": cal,
