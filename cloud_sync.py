@@ -36,6 +36,7 @@ _REPLACE_TABLES = (
     "system_rules",
     "veto_teams",
     "tg_sources",
+    "web_intel_sources",
 )
 
 # Yerel ayarı koruyarak birleştirilen tablolar
@@ -165,6 +166,18 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
     except Exception:
         pass
 
+    # web_intel_signals (son 600 Web/Medya/Forum/Editör sinyali)
+    try:
+        wi_cols = [r[1] for r in c.execute("PRAGMA table_info(web_intel_signals)").fetchall() if r[1] != "id"]
+        wi_rows = [
+            list(r)
+            for r in c.execute(f"SELECT {', '.join(wi_cols)} FROM web_intel_signals ORDER BY id DESC LIMIT 600").fetchall()
+        ]
+        tables_data["web_intel_signals"] = {"cols": wi_cols, "rows": list(reversed(wi_rows))}
+        row_counts["web_intel_signals"] = len(wi_rows)
+    except Exception:
+        pass
+
     # Özet metrikleri oku
     ver_tot = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
     ver_won = int((c.execute("SELECT SUM(CASE WHEN verdict_won=1 THEN 1 ELSE 0 END) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
@@ -178,11 +191,17 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
         tg_sig = int((c.execute("SELECT COUNT(*) FROM tg_signals").fetchone() or [0])[0] or 0)
     except Exception:
         tg_act, tg_shp, tg_sig = 0, 0, 0
+    try:
+        web_act = int((c.execute("SELECT COUNT(*) FROM web_intel_sources WHERE status='ACTIVE'").fetchone() or [0])[0] or 0)
+        web_sig = int((c.execute("SELECT COUNT(*) FROM web_intel_signals").fetchone() or [0])[0] or 0)
+        web_crisis = int((c.execute("SELECT COUNT(*) FROM web_intel_signals WHERE category IN ('INJURY_OUT', 'ROTATION_CRISIS')").fetchone() or [0])[0] or 0)
+    except Exception:
+        web_act, web_sig, web_crisis = 0, 0, 0
     conn.close()
 
     exported_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     payload = {
-        "schema_ver": 26,
+        "schema_ver": 27,
         "version": REEF_VERSION,
         "exported_at_utc": exported_at,
         "metrics": {
@@ -195,6 +214,9 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
             "tg_active_sources": tg_act,
             "tg_sharp_sources": tg_shp,
             "tg_total_signals": tg_sig,
+            "web_active_sources": web_act,
+            "web_total_signals": web_sig,
+            "web_crisis_alerts": web_crisis,
         },
         "tables": tables_data,
     }
@@ -208,7 +230,7 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
 
     bundle_size = os.path.getsize(out_gz_path)
     status_obj = {
-        "schema_ver": 26,
+        "schema_ver": 27,
         "version": REEF_VERSION,
         "exported_at_utc": exported_at,
         "bundle_bytes": bundle_size,
@@ -392,6 +414,46 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
                     to_ins_tg,
                 )
             merged_counts["tg_signals"] = len(to_ins_tg)
+
+    # web_intel_signals (PENDING olanları buluttaki WON/LOST/VOID ile güncelle, yenileri ekle)
+    if tables.get("web_intel_signals") and tables["web_intel_signals"].get("rows"):
+        wis = tables["web_intel_signals"]
+        local_cols = {r[1] for r in c.execute("PRAGMA table_info(web_intel_signals)").fetchall()}
+        keep_idx = [i for i, col in enumerate(wis["cols"]) if col in local_cols and col != "id"]
+        use_cols = [wis["cols"][i] for i in keep_idx]
+        if use_cols and all(k in use_cols for k in ("source_key", "item_hash", "match_key", "category")):
+            sk_p = use_cols.index("source_key")
+            ih_p = use_cols.index("item_hash")
+            mk_p = use_cols.index("match_key")
+            ct_p = use_cols.index("category")
+            st_p = use_cols.index("status") if "status" in use_cols else -1
+            existing_wi = {
+                (str(r[0]), str(r[1]), str(r[2]), str(r[3])): str(r[4] or "")
+                for r in c.execute("SELECT source_key, item_hash, match_key, category, status FROM web_intel_signals").fetchall()
+            }
+            ph = ",".join("?" for _ in use_cols)
+            rows = [[row[i] for i in keep_idx] for row in wis["rows"]]
+            to_ins_wi, to_del_wi = [], []
+            for r in rows:
+                wk = (str(r[sk_p]), str(r[ih_p]), str(r[mk_p] or ""), str(r[ct_p] or ""))
+                c_st = str(r[st_p] or "") if st_p >= 0 else ""
+                l_st = existing_wi.get(wk)
+                if l_st is None:
+                    to_ins_wi.append(r)
+                elif l_st == "PENDING" and c_st in ("WON", "LOST", "VOID"):
+                    to_del_wi.append(wk)
+                    to_ins_wi.append(r)
+            if to_del_wi:
+                c.executemany(
+                    "DELETE FROM web_intel_signals WHERE source_key=? AND item_hash=? AND match_key=? AND category=?",
+                    to_del_wi,
+                )
+            if to_ins_wi:
+                c.executemany(
+                    f"INSERT OR IGNORE INTO web_intel_signals ({', '.join(use_cols)}) VALUES ({ph})",
+                    to_ins_wi,
+                )
+            merged_counts["web_intel_signals"] = len(to_ins_wi)
 
     exp_at = str(payload.get("exported_at_utc") or "")
     now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
