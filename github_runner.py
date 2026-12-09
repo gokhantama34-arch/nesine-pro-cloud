@@ -47,6 +47,7 @@ def main():
     import engine
     import cloud_sync
 
+    os.environ["NESINE_CLOUD_MASTER"] = "1"
     init_db()
     summary = engine.run_30m_autonomous_cycle(
         runs_per_match=3000,
