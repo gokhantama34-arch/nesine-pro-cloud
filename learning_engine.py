@@ -1623,6 +1623,7 @@ def refresh_learning_snapshot():
         pass
 
     hist_corpus = int(sys_meta.get("historical_corpus_matches") or 0)
+    cloud_learned = int(sys_meta.get("cloud_learned_matches_total") or 0)
     conn.close()
 
     with _LEARN_LOCK:
@@ -1640,7 +1641,7 @@ def refresh_learning_snapshot():
         _MEMORY_SNAPSHOT["league_rich"] = league_rich
         _MEMORY_SNAPSHOT["error_memory"] = error_mem
         _MEMORY_SNAPSHOT["system_meta"] = sys_meta
-        _MEMORY_SNAPSHOT["last_cycle_report"]["total_learned_matches"] = max(tot_learned, hist_corpus)
+        _MEMORY_SNAPSHOT["last_cycle_report"]["total_learned_matches"] = max(tot_learned, hist_corpus, cloud_learned)
         _MEMORY_SNAPSHOT["last_cycle_report"]["historical_corpus_matches"] = hist_corpus
 
 
@@ -4484,10 +4485,11 @@ def get_last_learning_status():
         pass
     conn.close()
     hist_corpus = int(meta.get("historical_corpus_matches") or 0)
+    cloud_learned = int(meta.get("cloud_learned_matches_total") or 0)
     with _LEARN_LOCK:
         rep = dict(_MEMORY_SNAPSHOT["last_cycle_report"])
-    rep["total_learned_matches"] = max(tot_matches, hist_corpus)
-    rep["recent_processed_matches"] = tot_matches
+    rep["total_learned_matches"] = max(tot_matches, hist_corpus, cloud_learned)
+    rep["recent_processed_matches"] = max(tot_matches, cloud_learned)
     rep["historical_corpus_matches"] = hist_corpus
     rep["historical_htft_matches"] = int(meta.get("historical_htft_matches") or 0)
     rep["historical_odds_matches"] = int(meta.get("historical_odds_matches") or 0)
