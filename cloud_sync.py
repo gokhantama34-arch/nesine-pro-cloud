@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-NESİNE PRO REEF v23.0 — 7/24 İKİ YÖNLÜ GITHUB BULUT BEYİN SENKRONİZASYONU (SAF STDLIB)
-======================================================================================
-GitHub Actions her 30 dakikada bir tüm canlı bülteni simüle edip otopsi yaptığında:
-1) Öğrenilmiş tüm tabloları sıkıştırılmış `cloud_brain_latest.json.gz` ve hafif `cloud_status.json`
-   dosyalarına aktarır (`export_cloud_brain_bundle`).
-2) Masaüstü ve Android APK cihazları açılışta ve arka plan döngüsünde kullanıcının kendi yerel
-   kupon (`saved_coupons`) ve tahmin (`predictions`) geçmişini SİLMEDEN buluttaki güncel zekayı
-   içeri alır (`sync_from_github_cloud_brain` / `import_cloud_brain_bundle`).
+NESİNE PRO REEF v28.0 — 7/24 TEK BEYİN (PC = TELEFON = GITHUB BULUT) SENKRONİZASYONU
+=====================================================================================
+GitHub Actions Bulut Motoru (veya Bulut kapalıysa yerel master) döngüyü tamamladığında:
+1) Bütün öğrenilmiş tabloları, kuralları (`system_rules`), veto listesini (`veto_teams`),
+   tahmin geçmişini (`predictions`), performans sayacını (`performance_stats`),
+   simülasyon/otopsi arşivini ve Telegram + Web istihbaratını `cloud_brain_latest.json.gz`
+   ve `cloud_status.json` olarak yayınlar (`export_cloud_brain_bundle`, `schema_ver=28`).
+2) Masaüstü PC ve Android APK cihazları açılışta ve arka planda otoriter eşitleme yapar
+   (`sync_from_github_cloud_brain` / `import_cloud_brain_bundle`) -> yetim kural/tahmin/veto
+   farkı kalmaz; cihazlar buluttan daha yeni yerel kupon oluşturduysa onlar korunur.
 """
 import datetime
 import gzip
@@ -17,9 +19,9 @@ import re
 import sqlite3
 import urllib.request
 
-from database import get_conn, init_db, REEF_VERSION
+from database import get_conn, init_db, recalc_stats, REEF_VERSION
 
-# Tam snapshot olarak yenilenen öğrenilmiş beyin tabloları
+# Tam snapshot olarak atomik yenilenen otoriter beyin tabloları (DELETE + INSERT OR REPLACE)
 _REPLACE_TABLES = (
     "sim_calibration",
     "error_memory_stats",
@@ -37,10 +39,17 @@ _REPLACE_TABLES = (
     "veto_teams",
     "tg_sources",
     "web_intel_sources",
+    "performance_stats",
+    "evolution_parameters",
 )
 
-# Yerel ayarı koruyarak birleştirilen tablolar
-_LOCAL_META_PROTECT = ("cloud_brain_url", "last_cloud_sync_at", "last_cloud_exported_at")
+# Yerel cihaz ayarını koruyarak birleştirilen meta anahtarları
+_LOCAL_META_PROTECT = (
+    "cloud_brain_url",
+    "last_cloud_sync_at",
+    "last_cloud_exported_at",
+    "last_cloud_schema_ver",
+)
 DEFAULT_CLOUD_BRAIN_URL = "https://github.com/gokhantama34-arch/nesine-pro-cloud/releases/download/cloud-brain-latest/cloud_brain_latest.json.gz"
 
 
@@ -48,7 +57,6 @@ def _normalize_cloud_url(raw_url: str) -> str:
     u = str(raw_url or "").strip().rstrip("/")
     if not u:
         return ""
-    # https://github.com/USER/REPO -> releases/download/cloud-brain-latest/cloud_brain_latest.json.gz
     m = re.match(r"^https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?$", u)
     if m:
         return f"https://github.com/{m.group(1)}/{m.group(2)}/releases/download/cloud-brain-latest/cloud_brain_latest.json.gz"
@@ -69,23 +77,35 @@ def _derive_status_url(bundle_url: str) -> str:
     return ""
 
 
-def _http_get_bytes(url: str, timeout: int = 20) -> bytes:
+def _http_get_bytes(url: str, timeout: int = 25) -> bytes:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "NesineProQuant/23.0", "Accept": "*/*"},
+        headers={"User-Agent": "NesineProQuant/28.0", "Accept": "*/*"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
 
+def _ts_cmp_norm(ts_str: str) -> str:
+    s = str(ts_str or "").strip().replace("T", " ").replace("Z", "")
+    return s[:19]
+
+
 def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) -> dict:
     """
-    Öğrenilmiş beyin tablolarını, hata hafızasını, son 500 otopsi dersini, son 1500 simülasyon kaydını
-    ve son 300 öğrenilen maçı `cloud_brain_latest.json.gz` olarak dışa aktarır.
+    v28.0 Tek Beyin Anlık Görüntüsü:
+    Öğrenilmiş tüm beyin tablolarını, performans/kural/veto/tahmin/kupon/otopsi geçmişini,
+    simülasyonları ve Telegram + Web sinyallerini `cloud_brain_latest.json.gz` olarak dışa aktarır.
     """
     init_db()
     conn = get_conn()
     c = conn.cursor()
+
+    try:
+        recalc_stats(conn)
+        conn.commit()
+    except Exception:
+        pass
 
     tables_data = {}
     row_counts = {}
@@ -100,6 +120,9 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
         except Exception:
             pass
 
+    # Toplam processed_learning_matches sayısını system_meta'ya işle
+    plm_total = int((c.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone() or [0])[0] or 0)
+
     # system_meta (yerel cihaz url/senkron anahtarlarını hariç tut)
     try:
         m_cols = [r[1] for r in c.execute("PRAGMA table_info(system_meta)").fetchall()]
@@ -107,46 +130,95 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
         m_rows = [
             list(r)
             for r in c.execute(
-                f"SELECT {', '.join(m_cols)} FROM system_meta WHERE meta_key NOT IN ({ph})",
+                f"SELECT {', '.join(m_cols)} FROM system_meta WHERE meta_key NOT IN ({ph}) AND meta_key != 'cloud_learned_matches_total'",
                 _LOCAL_META_PROTECT,
             ).fetchall()
         ]
+        # cloud_learned_matches_total ekle
+        now_sql = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        if "updated_at" in m_cols and len(m_cols) >= 3:
+            extra_r = [None] * len(m_cols)
+            extra_r[m_cols.index("meta_key")] = "cloud_learned_matches_total"
+            extra_r[m_cols.index("meta_value")] = str(plm_total)
+            extra_r[m_cols.index("updated_at")] = now_sql
+            m_rows.append(extra_r)
+        elif "meta_key" in m_cols and "meta_value" in m_cols:
+            extra_r = [None] * len(m_cols)
+            extra_r[m_cols.index("meta_key")] = "cloud_learned_matches_total"
+            extra_r[m_cols.index("meta_value")] = str(plm_total)
+            m_rows.append(extra_r)
         tables_data["system_meta"] = {"cols": m_cols, "rows": m_rows}
         row_counts["system_meta"] = len(m_rows)
     except Exception:
         pass
 
-    # sim_autopsy_log (son 500)
+    # predictions (tüm tahmin kayıtları - id hariç, match_id unique)
+    try:
+        pr_cols = [r[1] for r in c.execute("PRAGMA table_info(predictions)").fetchall() if r[1] != "id"]
+        pr_rows = [
+            list(r)
+            for r in c.execute(f"SELECT {', '.join(pr_cols)} FROM predictions ORDER BY id ASC").fetchall()
+        ]
+        tables_data["predictions"] = {"cols": pr_cols, "rows": pr_rows}
+        row_counts["predictions"] = len(pr_rows)
+    except Exception:
+        pass
+
+    # autopsy_logs (son 500)
+    try:
+        al_cols = [r[1] for r in c.execute("PRAGMA table_info(autopsy_logs)").fetchall() if r[1] != "id"]
+        al_rows = [
+            list(r)
+            for r in c.execute(f"SELECT {', '.join(al_cols)} FROM autopsy_logs ORDER BY id DESC LIMIT 500").fetchall()
+        ]
+        tables_data["autopsy_logs"] = {"cols": al_cols, "rows": list(reversed(al_rows))}
+        row_counts["autopsy_logs"] = len(al_rows)
+    except Exception:
+        pass
+
+    # saved_coupons (son 250)
+    try:
+        sc_cols = [r[1] for r in c.execute("PRAGMA table_info(saved_coupons)").fetchall() if r[1] != "id"]
+        sc_rows = [
+            list(r)
+            for r in c.execute(f"SELECT {', '.join(sc_cols)} FROM saved_coupons ORDER BY id DESC LIMIT 250").fetchall()
+        ]
+        tables_data["saved_coupons"] = {"cols": sc_cols, "rows": list(reversed(sc_rows))}
+        row_counts["saved_coupons"] = len(sc_rows)
+    except Exception:
+        pass
+
+    # sim_autopsy_log (son 5000 - tüm aktif kayıtlar)
     try:
         a_cols = [r[1] for r in c.execute("PRAGMA table_info(sim_autopsy_log)").fetchall() if r[1] != "id"]
         a_rows = [
             list(r)
-            for r in c.execute(f"SELECT {', '.join(a_cols)} FROM sim_autopsy_log ORDER BY id DESC LIMIT 500").fetchall()
+            for r in c.execute(f"SELECT {', '.join(a_cols)} FROM sim_autopsy_log ORDER BY id DESC LIMIT 5000").fetchall()
         ]
         tables_data["sim_autopsy_log"] = {"cols": a_cols, "rows": list(reversed(a_rows))}
         row_counts["sim_autopsy_log"] = len(a_rows)
     except Exception:
         pass
 
-    # simulation_logs (son 1500)
+    # simulation_logs (son 8000 - tüm aktif kayıtlar)
     try:
         s_cols = [r[1] for r in c.execute("PRAGMA table_info(simulation_logs)").fetchall() if r[1] != "id"]
         s_rows = [
             list(r)
-            for r in c.execute(f"SELECT {', '.join(s_cols)} FROM simulation_logs ORDER BY id DESC LIMIT 1500").fetchall()
+            for r in c.execute(f"SELECT {', '.join(s_cols)} FROM simulation_logs ORDER BY id DESC LIMIT 8000").fetchall()
         ]
         tables_data["simulation_logs"] = {"cols": s_cols, "rows": list(reversed(s_rows))}
         row_counts["simulation_logs"] = len(s_rows)
     except Exception:
         pass
 
-    # processed_learning_matches (son 300 yeni maç)
+    # processed_learning_matches (son 2500 güncel maç)
     try:
         p_cols = [r[1] for r in c.execute("PRAGMA table_info(processed_learning_matches)").fetchall() if r[1] != "id"]
         p_rows = [
             list(r)
             for r in c.execute(
-                f"SELECT {', '.join(p_cols)} FROM processed_learning_matches ORDER BY match_date DESC LIMIT 300"
+                f"SELECT {', '.join(p_cols)} FROM processed_learning_matches ORDER BY match_date DESC, id DESC LIMIT 2500"
             ).fetchall()
         ]
         tables_data["processed_learning_matches"] = {"cols": p_cols, "rows": p_rows}
@@ -154,37 +226,49 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
     except Exception:
         pass
 
-    # tg_signals (son 600 sinyal)
+    # tg_signals (son 1000 sinyal)
     try:
         tg_cols = [r[1] for r in c.execute("PRAGMA table_info(tg_signals)").fetchall() if r[1] != "id"]
         tg_rows = [
             list(r)
-            for r in c.execute(f"SELECT {', '.join(tg_cols)} FROM tg_signals ORDER BY id DESC LIMIT 600").fetchall()
+            for r in c.execute(f"SELECT {', '.join(tg_cols)} FROM tg_signals ORDER BY id DESC LIMIT 1000").fetchall()
         ]
         tables_data["tg_signals"] = {"cols": tg_cols, "rows": list(reversed(tg_rows))}
         row_counts["tg_signals"] = len(tg_rows)
     except Exception:
         pass
 
-    # web_intel_signals (son 600 Web/Medya/Forum/Editör sinyali)
+    # web_intel_signals (son 1000 Web/Medya/Forum/Editör sinyali)
     try:
         wi_cols = [r[1] for r in c.execute("PRAGMA table_info(web_intel_signals)").fetchall() if r[1] != "id"]
         wi_rows = [
             list(r)
-            for r in c.execute(f"SELECT {', '.join(wi_cols)} FROM web_intel_signals ORDER BY id DESC LIMIT 600").fetchall()
+            for r in c.execute(f"SELECT {', '.join(wi_cols)} FROM web_intel_signals ORDER BY id DESC LIMIT 1000").fetchall()
         ]
         tables_data["web_intel_signals"] = {"cols": wi_cols, "rows": list(reversed(wi_rows))}
         row_counts["web_intel_signals"] = len(wi_rows)
     except Exception:
         pass
 
-    # Özet metrikleri oku
+    # Özet dashboard & öğrenme metriklerini oku
     ver_tot = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
     ver_won = int((c.execute("SELECT SUM(CASE WHEN verdict_won=1 THEN 1 ELSE 0 END) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
     pend_tot = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='PENDING'").fetchone() or [0])[0] or 0)
     em_blk = int((c.execute("SELECT COUNT(*) FROM error_memory_stats WHERE is_blocked=1").fetchone() or [0])[0] or 0)
     aut_tot = int((c.execute("SELECT COUNT(*) FROM sim_autopsy_log").fetchone() or [0])[0] or 0)
     pat_act = int((c.execute("SELECT COUNT(*) FROM sim_error_patterns WHERE is_active=1").fetchone() or [0])[0] or 0)
+
+    ps_row = c.execute("SELECT total_evaluated, wins, losses, success_rate FROM performance_stats WHERE id=1").fetchone()
+    tot_eval = int((ps_row[0] if ps_row else 0) or 0)
+    tot_wins = int((ps_row[1] if ps_row else 0) or 0)
+    tot_loss = int((ps_row[2] if ps_row else 0) or 0)
+    tot_sr = float((ps_row[3] if ps_row else 0.0) or 0.0)
+    act_rules = int((c.execute("SELECT COUNT(*) FROM system_rules WHERE is_active=1").fetchone() or [0])[0] or 0)
+    tot_rules = int((c.execute("SELECT COUNT(*) FROM system_rules").fetchone() or [0])[0] or 0)
+    veto_act = int((c.execute("SELECT COUNT(*) FROM veto_teams WHERE is_active=1").fetchone() or [0])[0] or 0)
+    hist_corp_row = c.execute("SELECT meta_value FROM system_meta WHERE meta_key='historical_corpus_matches'").fetchone()
+    hist_corp = int((hist_corp_row[0] if hist_corp_row else 0) or 0)
+
     try:
         tg_act = int((c.execute("SELECT COUNT(*) FROM tg_sources WHERE status='ACTIVE' AND tier != 'BANNED'").fetchone() or [0])[0] or 0)
         tg_shp = int((c.execute("SELECT COUNT(*) FROM tg_sources WHERE tier='SHARP'").fetchone() or [0])[0] or 0)
@@ -201,7 +285,7 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
 
     exported_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     payload = {
-        "schema_ver": 27,
+        "schema_ver": 28,
         "version": REEF_VERSION,
         "exported_at_utc": exported_at,
         "metrics": {
@@ -211,6 +295,14 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
             "error_memory_blocks": em_blk,
             "total_autopsies": aut_tot,
             "active_patterns": pat_act,
+            "total_evaluated": tot_eval,
+            "wins": tot_wins,
+            "losses": tot_loss,
+            "success_rate": round(tot_sr, 1),
+            "active_rules_count": act_rules,
+            "total_rules_count": tot_rules,
+            "veto_count": veto_act,
+            "total_learned_matches": max(plm_total, hist_corp),
             "tg_active_sources": tg_act,
             "tg_sharp_sources": tg_shp,
             "tg_total_signals": tg_sig,
@@ -230,7 +322,7 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
 
     bundle_size = os.path.getsize(out_gz_path)
     status_obj = {
-        "schema_ver": 27,
+        "schema_ver": 28,
         "version": REEF_VERSION,
         "exported_at_utc": exported_at,
         "bundle_bytes": bundle_size,
@@ -249,8 +341,9 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
 
 def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
     """
-    `cloud_brain_latest.json.gz` paketini kullanıcının yerel kupon/tahminlerine dokunmadan
-    mevcut SQLite veritabanına güvenle birleştirir.
+    `cloud_brain_latest.json.gz` paketini yerel SQLite veritabanına OTORİTER (1:1 Tek Beyin)
+    olarak uygular. Yerel cihazda bulut anlık görüntüsünden SONRA oluşturulmuş `KUPON-%`
+    tahminleri ve kuponları varsa korunur; eski/yetim yerel kural, veto ve analiz fazlalıkları temizlenir.
     """
     if isinstance(gz_bytes_or_path, dict):
         payload = gz_bytes_or_path
@@ -267,7 +360,12 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
     if not tables:
         return {"ok": False, "error": "Boş Bulut Beyin paketi"}
 
-    init_db()
+    schema_ver = int(payload.get("schema_ver") or 26)
+    exp_at = str(payload.get("exported_at_utc") or "")
+    exp_norm = _ts_cmp_norm(exp_at)
+
+    if conn is None:
+        init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -279,6 +377,9 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
         t_obj = tables.get(tbl)
         if not t_obj or not t_obj.get("cols"):
             continue
+        rows_raw = t_obj.get("rows") or []
+        if not rows_raw:
+            continue
         local_cols = {r[1] for r in c.execute(f"PRAGMA table_info({tbl})").fetchall()}
         src_cols = t_obj["cols"]
         keep_idx = [i for i, col in enumerate(src_cols) if col in local_cols]
@@ -286,26 +387,119 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
             continue
         use_cols = [src_cols[i] for i in keep_idx]
         ph = ",".join("?" for _ in use_cols)
-        rows = [[row[i] for i in keep_idx] for row in (t_obj.get("rows") or [])]
-        if rows:
-            c.executemany(
-                f"INSERT OR REPLACE INTO {tbl} ({', '.join(use_cols)}) VALUES ({ph})",
-                rows,
-            )
-            merged_counts[tbl] = len(rows)
+        rows = [[row[i] for i in keep_idx] for row in rows_raw]
+        c.execute(f"DELETE FROM {tbl}")
+        c.executemany(
+            f"INSERT OR REPLACE INTO {tbl} ({', '.join(use_cols)}) VALUES ({ph})",
+            rows,
+        )
+        merged_counts[tbl] = len(rows)
 
     # system_meta
     if tables.get("system_meta") and tables["system_meta"].get("rows"):
         sm = tables["system_meta"]
-        ph = ",".join("?" for _ in sm["cols"])
-        mk_idx = sm["cols"].index("meta_key") if "meta_key" in sm["cols"] else 0
-        filtered = [r for r in sm["rows"] if r[mk_idx] not in _LOCAL_META_PROTECT]
-        if filtered:
+        local_cols = {r[1] for r in c.execute("PRAGMA table_info(system_meta)").fetchall()}
+        keep_idx = [i for i, col in enumerate(sm["cols"]) if col in local_cols]
+        use_cols = [sm["cols"][i] for i in keep_idx]
+        if use_cols and "meta_key" in use_cols:
+            ph = ",".join("?" for _ in use_cols)
+            mk_idx = use_cols.index("meta_key")
+            rows = [[row[i] for i in keep_idx] for row in sm["rows"]]
+            filtered = [r for r in rows if r[mk_idx] not in _LOCAL_META_PROTECT]
+            if filtered:
+                c.executemany(
+                    f"INSERT OR REPLACE INTO system_meta ({', '.join(use_cols)}) VALUES ({ph})",
+                    filtered,
+                )
+                merged_counts["system_meta"] = len(filtered)
+
+    # predictions (v28 otoriter eşitleme: buluttan SONRA yerel cihazda kaydedilmiş KUPON-% varsa koru)
+    if tables.get("predictions") and tables["predictions"].get("rows"):
+        pr = tables["predictions"]
+        local_cols_list = [r[1] for r in c.execute("PRAGMA table_info(predictions)").fetchall() if r[1] != "id"]
+        local_cols = set(local_cols_list)
+        keep_idx = [i for i, col in enumerate(pr["cols"]) if col in local_cols and col != "id"]
+        use_cols = [pr["cols"][i] for i in keep_idx]
+        if use_cols and "match_id" in use_cols:
+            mid_pos = use_cols.index("match_id")
+            rows = [[row[i] for i in keep_idx] for row in pr["rows"]]
+            cloud_mids = {str(r[mid_pos] or "") for r in rows}
+
+            preserved_local = []
+            if exp_norm:
+                loc_cols_csv = ", ".join(local_cols_list)
+                for lr in c.execute(
+                    f"SELECT {loc_cols_csv} FROM predictions WHERE coupon_type LIKE 'KUPON-%' AND status='PENDING'"
+                ).fetchall():
+                    ld = dict(zip(local_cols_list, lr))
+                    cr_norm = _ts_cmp_norm(ld.get("created_at") or "")
+                    if cr_norm and cr_norm > exp_norm and str(ld.get("match_id") or "") not in cloud_mids:
+                        preserved_local.append([ld[col] for col in local_cols_list])
+
+            c.execute("DELETE FROM predictions")
+            ph = ",".join("?" for _ in use_cols)
             c.executemany(
-                f"INSERT OR REPLACE INTO system_meta ({', '.join(sm['cols'])}) VALUES ({ph})",
-                filtered,
+                f"INSERT OR REPLACE INTO predictions ({', '.join(use_cols)}) VALUES ({ph})",
+                rows,
             )
-            merged_counts["system_meta"] = len(filtered)
+            if preserved_local:
+                ph_l = ",".join("?" for _ in local_cols_list)
+                c.executemany(
+                    f"INSERT OR IGNORE INTO predictions ({', '.join(local_cols_list)}) VALUES ({ph_l})",
+                    preserved_local,
+                )
+            merged_counts["predictions"] = len(rows)
+
+    # autopsy_logs
+    if tables.get("autopsy_logs") and tables["autopsy_logs"].get("rows"):
+        al = tables["autopsy_logs"]
+        local_cols = {r[1] for r in c.execute("PRAGMA table_info(autopsy_logs)").fetchall()}
+        keep_idx = [i for i, col in enumerate(al["cols"]) if col in local_cols and col != "id"]
+        use_cols = [al["cols"][i] for i in keep_idx]
+        if use_cols:
+            ph = ",".join("?" for _ in use_cols)
+            rows = [[row[i] for i in keep_idx] for row in al["rows"]]
+            c.execute("DELETE FROM autopsy_logs")
+            c.executemany(
+                f"INSERT INTO autopsy_logs ({', '.join(use_cols)}) VALUES ({ph})",
+                rows,
+            )
+            merged_counts["autopsy_logs"] = len(rows)
+
+    # saved_coupons (buluttan sonra yerelde üretilenleri koru)
+    if tables.get("saved_coupons") and tables["saved_coupons"].get("rows"):
+        sc = tables["saved_coupons"]
+        local_cols_list = [r[1] for r in c.execute("PRAGMA table_info(saved_coupons)").fetchall() if r[1] != "id"]
+        local_cols = set(local_cols_list)
+        keep_idx = [i for i, col in enumerate(sc["cols"]) if col in local_cols and col != "id"]
+        use_cols = [sc["cols"][i] for i in keep_idx]
+        if use_cols and "coupon_code" in use_cols:
+            cc_pos = use_cols.index("coupon_code")
+            rows = [[row[i] for i in keep_idx] for row in sc["rows"]]
+            cloud_ccs = {str(r[cc_pos] or "") for r in rows}
+
+            preserved_sc = []
+            if exp_norm:
+                loc_cols_csv = ", ".join(local_cols_list)
+                for lr in c.execute(f"SELECT {loc_cols_csv} FROM saved_coupons").fetchall():
+                    ld = dict(zip(local_cols_list, lr))
+                    cr_norm = _ts_cmp_norm(ld.get("created_at") or "")
+                    if cr_norm and cr_norm > exp_norm and str(ld.get("coupon_code") or "") not in cloud_ccs:
+                        preserved_sc.append([ld[col] for col in local_cols_list])
+
+            c.execute("DELETE FROM saved_coupons")
+            ph = ",".join("?" for _ in use_cols)
+            c.executemany(
+                f"INSERT OR IGNORE INTO saved_coupons ({', '.join(use_cols)}) VALUES ({ph})",
+                rows,
+            )
+            if preserved_sc:
+                ph_l = ",".join("?" for _ in local_cols_list)
+                c.executemany(
+                    f"INSERT OR IGNORE INTO saved_coupons ({', '.join(local_cols_list)}) VALUES ({ph_l})",
+                    preserved_sc,
+                )
+            merged_counts["saved_coupons"] = len(rows)
 
     # processed_learning_matches
     if tables.get("processed_learning_matches") and tables["processed_learning_matches"].get("rows"):
@@ -322,7 +516,7 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
             )
             merged_counts["processed_learning_matches"] = len(rows)
 
-    # sim_autopsy_log
+    # sim_autopsy_log (v28 tam snapshot gelirse otoriter yenile)
     if tables.get("sim_autopsy_log") and tables["sim_autopsy_log"].get("rows"):
         au = tables["sim_autopsy_log"]
         local_cols = {r[1] for r in c.execute("PRAGMA table_info(sim_autopsy_log)").fetchall()}
@@ -331,50 +525,60 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
         if use_cols:
             ph = ",".join("?" for _ in use_cols)
             rows = [[row[i] for i in keep_idx] for row in au["rows"]]
+            if schema_ver >= 28 and len(rows) >= 500:
+                c.execute("DELETE FROM sim_autopsy_log")
             c.executemany(
                 f"INSERT OR IGNORE INTO sim_autopsy_log ({', '.join(use_cols)}) VALUES ({ph})",
                 rows,
             )
             merged_counts["sim_autopsy_log"] = len(rows)
 
-    # simulation_logs (mevcut PENDING'leri buluttaki VERIFIED sonuçlarla güncelle, yenileri ekle)
+    # simulation_logs (v28 tam snapshot gelirse otoriter yenile, aksi halde ekle/güncelle)
     if tables.get("simulation_logs") and tables["simulation_logs"].get("rows"):
         sl = tables["simulation_logs"]
         local_cols = {r[1] for r in c.execute("PRAGMA table_info(simulation_logs)").fetchall()}
         keep_idx = [i for i, col in enumerate(sl["cols"]) if col in local_cols and col != "id"]
         use_cols = [sl["cols"][i] for i in keep_idx]
         if use_cols and "match_key" in use_cols:
-            mk_pos = use_cols.index("match_key")
-            st_pos = use_cols.index("status") if "status" in use_cols else -1
-            existing = {
-                str(r[0]): str(r[1] or "")
-                for r in c.execute("SELECT match_key, status FROM simulation_logs WHERE match_key IS NOT NULL").fetchall()
-            }
             ph = ",".join("?" for _ in use_cols)
             rows = [[row[i] for i in keep_idx] for row in sl["rows"]]
-            to_insert = []
-            keys_replace = []
-            for r in rows:
-                mk = str(r[mk_pos] or "")
-                if not mk:
-                    continue
-                cloud_st = str(r[st_pos] or "") if st_pos >= 0 else ""
-                loc_st = existing.get(mk)
-                if loc_st is None:
-                    to_insert.append(r)
-                elif loc_st != "VERIFIED" and cloud_st == "VERIFIED":
-                    keys_replace.append((mk,))
-                    to_insert.append(r)
-            if keys_replace:
-                c.executemany("DELETE FROM simulation_logs WHERE match_key=?", keys_replace)
-            if to_insert:
+            if schema_ver >= 28 and len(rows) >= 1000:
+                c.execute("DELETE FROM simulation_logs")
                 c.executemany(
                     f"INSERT OR IGNORE INTO simulation_logs ({', '.join(use_cols)}) VALUES ({ph})",
-                    to_insert,
+                    rows,
                 )
-            merged_counts["simulation_logs"] = len(to_insert)
+                merged_counts["simulation_logs"] = len(rows)
+            else:
+                mk_pos = use_cols.index("match_key")
+                st_pos = use_cols.index("status") if "status" in use_cols else -1
+                existing = {
+                    str(r[0]): str(r[1] or "")
+                    for r in c.execute("SELECT match_key, status FROM simulation_logs WHERE match_key IS NOT NULL").fetchall()
+                }
+                to_insert = []
+                keys_replace = []
+                for r in rows:
+                    mk = str(r[mk_pos] or "")
+                    if not mk:
+                        continue
+                    cloud_st = str(r[st_pos] or "") if st_pos >= 0 else ""
+                    loc_st = existing.get(mk)
+                    if loc_st is None:
+                        to_insert.append(r)
+                    elif loc_st != "VERIFIED" and cloud_st == "VERIFIED":
+                        keys_replace.append((mk,))
+                        to_insert.append(r)
+                if keys_replace:
+                    c.executemany("DELETE FROM simulation_logs WHERE match_key=?", keys_replace)
+                if to_insert:
+                    c.executemany(
+                        f"INSERT OR IGNORE INTO simulation_logs ({', '.join(use_cols)}) VALUES ({ph})",
+                        to_insert,
+                    )
+                merged_counts["simulation_logs"] = len(to_insert)
 
-    # tg_signals (PENDING olanları buluttaki WON/LOST/VOID ile güncelle, yenileri ekle)
+    # tg_signals
     if tables.get("tg_signals") and tables["tg_signals"].get("rows"):
         tgs = tables["tg_signals"]
         local_cols = {r[1] for r in c.execute("PRAGMA table_info(tg_signals)").fetchall()}
@@ -392,8 +596,7 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
             }
             ph = ",".join("?" for _ in use_cols)
             rows = [[row[i] for i in keep_idx] for row in tgs["rows"]]
-            to_ins_tg = []
-            to_del_tg = []
+            to_ins_tg, to_del_tg = [], []
             for r in rows:
                 sig_k = (str(r[u_pos]), int(r[m_pos] or 0), str(r[k_pos] or ""), str(r[mk_pos] or ""))
                 c_st = str(r[st_pos] or "") if st_pos >= 0 else ""
@@ -415,7 +618,7 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
                 )
             merged_counts["tg_signals"] = len(to_ins_tg)
 
-    # web_intel_signals (PENDING olanları buluttaki WON/LOST/VOID ile güncelle, yenileri ekle)
+    # web_intel_signals
     if tables.get("web_intel_signals") and tables["web_intel_signals"].get("rows"):
         wis = tables["web_intel_signals"]
         local_cols = {r[1] for r in c.execute("PRAGMA table_info(web_intel_signals)").fetchall()}
@@ -455,7 +658,6 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
                 )
             merged_counts["web_intel_signals"] = len(to_ins_wi)
 
-    exp_at = str(payload.get("exported_at_utc") or "")
     now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     c.execute(
         "INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at) VALUES ('last_cloud_sync_at', ?, CURRENT_TIMESTAMP)",
@@ -466,19 +668,30 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
             "INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at) VALUES ('last_cloud_exported_at', ?, CURRENT_TIMESTAMP)",
             (exp_at,),
         )
+    c.execute(
+        "INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at) VALUES ('last_cloud_schema_ver', ?, CURRENT_TIMESTAMP)",
+        (str(schema_ver),),
+    )
+
+    try:
+        recalc_stats(conn)
+    except Exception:
+        pass
 
     if close_after:
         conn.commit()
         conn.close()
 
     try:
-        from learning_engine import refresh_learning_snapshot
+        from learning_engine import invalidate_sim_report_cache, refresh_learning_snapshot
+        invalidate_sim_report_cache()
         refresh_learning_snapshot()
     except Exception:
         pass
 
     return {
         "ok": True,
+        "schema_ver": schema_ver,
         "exported_at_utc": exp_at,
         "synced_at_utc": now_iso,
         "merged_counts": merged_counts,
@@ -491,12 +704,31 @@ def _read_cloud_meta() -> dict:
         init_db()
         conn = get_conn()
         rows = conn.execute(
-            "SELECT meta_key, meta_value FROM system_meta WHERE meta_key IN ('cloud_brain_url', 'last_cloud_sync_at', 'last_cloud_exported_at')"
+            "SELECT meta_key, meta_value FROM system_meta WHERE meta_key IN ('cloud_brain_url', 'last_cloud_sync_at', 'last_cloud_exported_at', 'last_cloud_schema_ver')"
         ).fetchall()
         conn.close()
         return {str(r[0]): str(r[1] or "") for r in rows}
     except Exception:
         return {}
+
+
+def is_cloud_brain_fresh(max_age_hours: float = 18.0) -> bool:
+    """Buluttaki son paketin taze (`<= max_age_hours` saat) olup olmadığını kontrol eder."""
+    try:
+        if os.environ.get("NESINE_CLOUD_MASTER") == "1":
+            return False
+        meta = _read_cloud_meta()
+        exp_raw = str(meta.get("last_cloud_exported_at") or "").strip()
+        if not exp_raw:
+            return False
+        s = exp_raw.replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        age_h = (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 3600.0
+        return -1.0 <= age_h <= float(max_age_hours)
+    except Exception:
+        return False
 
 
 def set_cloud_brain_url(raw_url: str) -> dict:
@@ -517,18 +749,23 @@ def get_cloud_sync_status() -> dict:
     env_url = _normalize_cloud_url(os.environ.get("NESINE_CLOUD_BRAIN_URL") or "")
     cfg_url = _normalize_cloud_url(meta.get("cloud_brain_url") or "")
     eff_url = cfg_url or env_url or DEFAULT_CLOUD_BRAIN_URL
+    fresh = is_cloud_brain_fresh(18.0)
     return {
         "ok": True,
         "configured": bool(eff_url),
         "cloud_brain_url": eff_url,
         "last_cloud_sync_at": meta.get("last_cloud_sync_at") or "",
         "last_cloud_exported_at": meta.get("last_cloud_exported_at") or "",
+        "last_cloud_schema_ver": int(meta.get("last_cloud_schema_ver") or 0),
+        "is_cloud_fresh": fresh,
+        "sync_mode": "UNIFIED_CLOUD" if fresh else "LOCAL_FALLBACK",
     }
 
 
-def sync_from_github_cloud_brain(cloud_url: str = None, force: bool = False, timeout: int = 20) -> dict:
+def sync_from_github_cloud_brain(cloud_url: str = None, force: bool = False, timeout: int = 25) -> dict:
     """
-    Yapılandırılmış GitHub Bulut Beyin adresinden güncel öğrenilmiş beyin paketini indirip birleştirir.
+    Yapılandırılmış GitHub Bulut Beyin adresinden güncel Tek Beyin paketini indirip otoriter eşitler.
+    `remote_schema_ver > local_schema_ver` ise `force=False` olsa bile anında tam güncelleme yapar.
     """
     meta = _read_cloud_meta()
     raw = cloud_url or meta.get("cloud_brain_url") or os.environ.get("NESINE_CLOUD_BRAIN_URL") or DEFAULT_CLOUD_BRAIN_URL
@@ -537,21 +774,26 @@ def sync_from_github_cloud_brain(cloud_url: str = None, force: bool = False, tim
         return {"ok": False, "skipped": True, "reason": "GitHub Bulut URL henüz tanımlanmadı"}
 
     last_exp = meta.get("last_cloud_exported_at") or ""
+    local_schema = int(meta.get("last_cloud_schema_ver") or 0)
     status_url = _derive_status_url(bundle_url)
     if not force and status_url and last_exp:
         try:
             st_raw = _http_get_bytes(status_url, timeout=6)
             st_obj = json.loads(st_raw.decode("utf-8"))
             remote_exp = str(st_obj.get("exported_at_utc") or "")
-            if remote_exp and remote_exp <= last_exp:
+            remote_schema = int(st_obj.get("schema_ver") or 0)
+            if remote_schema <= local_schema and remote_exp and remote_exp <= last_exp:
                 return {
                     "ok": True,
                     "up_to_date": True,
+                    "schema_ver": remote_schema,
                     "exported_at_utc": remote_exp,
                     "metrics": {
                         "verified_sims": st_obj.get("verified_sims"),
                         "verdict_acc_pct": st_obj.get("verdict_acc_pct"),
                         "error_memory_blocks": st_obj.get("error_memory_blocks"),
+                        "total_evaluated": st_obj.get("total_evaluated"),
+                        "active_rules_count": st_obj.get("active_rules_count"),
                     },
                 }
         except Exception:
