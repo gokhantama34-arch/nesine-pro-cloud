@@ -108,6 +108,11 @@ except Exception:
         return {"ok": False, "active_sources": 0, "total_signals": 0, "crisis_alerts": 0}
     def _empty_web_intel():
         return {"total_signals": 0, "has_media_injury_shock": False, "has_rotation_crisis": False, "top_items": []}
+try:
+    from cloud_sync import is_cloud_brain_fresh
+except Exception:
+    def is_cloud_brain_fresh(*args, **kwargs):
+        return False
 
 _BULLETIN_CACHE = {
     "timestamp": 0.0,
@@ -1134,6 +1139,10 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
                 pass
 
         cap_res = bulk_capture_all_bulletin_simulations(all_matches, runs_per_match=runs_per_match)
+        try:
+            auto_capture_daily_bulletin_predictions(all_matches)
+        except Exception:
+            pass
         learn_res = auto_resolve_pending_autopsies(force_refresh=True, direct_budget=int(direct_budget or 450))
 
         aut_res = {}
@@ -1156,6 +1165,10 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
                 web_ver = {}
             em_res = rebuild_error_memory(conn)
             ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
+            try:
+                recalc_stats(conn)
+            except Exception:
+                pass
             conn.commit()
             conn.close()
         except Exception as e_cyc:
@@ -1470,7 +1483,10 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
         _BULLETIN_CACHE["total_bulletin_count"] = len(raw_matches)
 
     # Canlı bültenden en yüksek güvenli elit karşılaşmaları otomatik takip & öğrenme havuzuna ekle
-    if source == "NESINE_CANLI_BULTEN_TAMAMI" and not elite_only and not skip_auto_capture:
+    # NOT: GitHub Bulut Beyin taze (<=18 sa) ise yerel cihazlar ayrı OTONOM BÜLTEN çatalı üretmez!
+    if source == "NESINE_CANLI_BULTEN_TAMAMI" and not elite_only and not skip_auto_capture and (
+        os.environ.get("NESINE_CLOUD_MASTER") == "1" or not is_cloud_brain_fresh(18.0)
+    ):
         try:
             auto_capture_daily_bulletin_predictions(out)
         except Exception:
