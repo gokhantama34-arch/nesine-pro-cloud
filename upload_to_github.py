@@ -34,9 +34,10 @@ def _gh_api(method: str, url: str, token: str, data=None, content_type="applicat
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
-            "User-Agent": "NesineProUploader/23.0",
+            "User-Agent": "NesineProUploader/28.0",
             "X-GitHub-Api-Version": "2022-11-28",
             "Content-Type": content_type,
+            "Cache-Control": "no-cache",
         },
     )
     try:
@@ -148,12 +149,20 @@ def main():
     for full_p, rel_p in files:
         with open(full_p, "rb") as f:
             b64 = base64.b64encode(f.read()).decode("ascii")
-        g_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/{rel_p}?ref={branch}"
-        st_f, f_info = _gh_api("GET", g_url, token)
-        body = {"message": f"Sync v26.0 Swarm-Intel cloud file: {rel_p}", "content": b64, "branch": branch}
-        if st_f == 200 and f_info.get("sha"):
-            body["sha"] = f_info["sha"]
-        st_p, p_res = _gh_api("PUT", f"https://api.github.com/repos/{owner}/{repo_name}/contents/{rel_p}", token, body)
+        st_p, p_res = 0, {}
+        for attempt in range(3):
+            g_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/{rel_p}?ref={branch}&_={int(time.time() * 1000)}"
+            st_f, f_info = _gh_api("GET", g_url, token)
+            body = {"message": f"Sync v28.0 Unified Sync cloud file: {rel_p}", "content": b64, "branch": branch}
+            if st_f == 200 and f_info.get("sha"):
+                body["sha"] = f_info["sha"]
+            st_p, p_res = _gh_api("PUT", f"https://api.github.com/repos/{owner}/{repo_name}/contents/{rel_p}", token, body)
+            if st_p in (200, 201):
+                break
+            if st_p == 409 and attempt < 2:
+                time.sleep(1.0)
+                continue
+            break
         if st_p not in (200, 201):
             print(f"  HATA ({rel_p}):", st_p, p_res)
             sys.exit(1)
