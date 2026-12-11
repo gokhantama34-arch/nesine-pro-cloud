@@ -33,6 +33,7 @@ _REPLACE_TABLES = (
     "league_rich_stats",
     "odds_band_stats",
     "htft_pattern_stats",
+    "draw_htft_benchmarks",
     "ml_models",
     "referee_profiles",
     "system_rules",
@@ -80,7 +81,7 @@ def _derive_status_url(bundle_url: str) -> str:
 def _http_get_bytes(url: str, timeout: int = 25) -> bytes:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "NesineProQuant/28.0", "Accept": "*/*"},
+        headers={"User-Agent": "NesineProQuant/29.0", "Accept": "*/*"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
@@ -285,7 +286,7 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
 
     exported_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     payload = {
-        "schema_ver": 28,
+        "schema_ver": 29,
         "version": REEF_VERSION,
         "exported_at_utc": exported_at,
         "metrics": {
@@ -322,7 +323,7 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
 
     bundle_size = os.path.getsize(out_gz_path)
     status_obj = {
-        "schema_ver": 28,
+        "schema_ver": 29,
         "version": REEF_VERSION,
         "exported_at_utc": exported_at,
         "bundle_bytes": bundle_size,
