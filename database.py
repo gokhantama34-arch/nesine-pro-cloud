@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v28.0 Unified Sync — PC=Telefon=Bulut %100 Tek Beyin + Triple-Intel"
+REEF_VERSION = "Reef Harness v29.0 Draw/HTFT Quantum + Auto-Verify — PC=Telefon=Bulut + Triple-Intel"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -550,6 +550,11 @@ def _init_db_impl():
         ("btts_correct", "INTEGER DEFAULT 0"),
         ("ht_correct", "INTEGER"),
         ("brier_score", "REAL"),
+        ("mc_xx_pct", "REAL DEFAULT 0.0"),
+        ("mc_1x_pct", "REAL DEFAULT 0.0"),
+        ("mc_2x_pct", "REAL DEFAULT 0.0"),
+        ("draw_radar_tier", "TEXT DEFAULT ''"),
+        ("draw_radar_market", "TEXT DEFAULT ''"),
     ]
     for col_nm, col_def in sim_extra_cols:
         try:
@@ -813,6 +818,30 @@ def _init_db_impl():
     c.execute("CREATE INDEX IF NOT EXISTS idx_tg_signals_status ON tg_signals(status)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_tg_signals_match_date ON tg_signals(match_date)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_tg_messages_user ON tg_messages_raw(username, msg_id)")
+
+    # v29.0 Son 3 Yıl (19.724 Maç) Beraberlik & İY/MS (MS X, X/X, 1/X, 2/X) Kıyas Tablosu
+    c.execute("""CREATE TABLE IF NOT EXISTS draw_htft_benchmarks (
+        scope_key TEXT PRIMARY KEY,
+        category TEXT DEFAULT 'OVERALL',
+        label TEXT DEFAULT '',
+        sample_n INTEGER DEFAULT 0,
+        draw_pct REAL DEFAULT 0.0,
+        xx_pct REAL DEFAULT 0.0,
+        hx1_pct REAL DEFAULT 0.0,
+        ax2_pct REAL DEFAULT 0.0,
+        avg_o1 REAL DEFAULT 0.0,
+        avg_ox REAL DEFAULT 0.0,
+        avg_o2 REAL DEFAULT 0.0,
+        avg_u25 REAL DEFAULT 0.0,
+        avg_o25 REAL DEFAULT 0.0,
+        flat_roi_x REAL DEFAULT 0.0,
+        sim_draw_pct REAL DEFAULT 0.0,
+        sim_xx_pct REAL DEFAULT 0.0,
+        sim_1x_pct REAL DEFAULT 0.0,
+        sim_2x_pct REAL DEFAULT 0.0,
+        note TEXT DEFAULT '',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
 
     # v27.0 Web, Spor Medyası, Köşe Yazarı, Forum & Resmi Editör İstihbaratı Tabloları
     c.execute("""CREATE TABLE IF NOT EXISTS web_intel_sources (
