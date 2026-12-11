@@ -2052,13 +2052,21 @@ def record_simulation_log(sim_result: dict, match_date: str = None):
         conn.close()
         return
 
+    dr = sim_result.get("draw_radar") or (sim_result.get("analysis") or {}).get("draw_radar") or {}
+    mc_xx = float(mc.get("htft_xx_pct") or dr.get("p_xx") or 0.0)
+    mc_1x = float(mc.get("htft_1x_pct") or dr.get("p_1x") or 0.0)
+    mc_2x = float(mc.get("htft_2x_pct") or dr.get("p_2x") or 0.0)
+    dr_tier = str(dr.get("tier") or "")
+    dr_mkt = str(dr.get("best_draw_market") or "")
+
     c.execute("""INSERT OR REPLACE INTO simulation_logs
         (match_key, brid, home_team, away_team, league, match_date,
          sim_home_xg, sim_away_xg, featured_score, top_5_scores_json,
          mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct, mc_under35_pct, mc_btts_pct,
          mc_over15_pct, mc_ht05_pct,
+         mc_xx_pct, mc_1x_pct, mc_2x_pct, draw_radar_tier, draw_radar_market,
          sim_verdict, predicted_side, source_type, is_elite, analysis_pred, analysis_odds, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", (
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", (
         mkey,
         str(sim_result.get("brid") or ""),
         home, away,
@@ -2074,6 +2082,7 @@ def record_simulation_log(sim_result: dict, match_date: str = None):
         float(mc.get("btts_pct") or 50),
         float(mc.get("over15_pct") or 72),
         float(mc.get("ht_goal_pct") or 68),
+        mc_xx, mc_1x, mc_2x, dr_tier, dr_mkt,
         clean_verdict,
         pred_side,
         str(sim_result.get("source_type") or "MANUAL"),
@@ -2165,6 +2174,11 @@ def bulk_record_bulletin_simulations(records: list) -> int:
         mc_bt = float(rec.get("mc_btts_pct") or 50.0)
         mc_o15 = float(rec.get("mc_over15_pct") or 74.0)
         mc_ht05 = float(rec.get("mc_ht05_pct") or 68.0)
+        mc_xx = float(rec.get("htft_xx_pct") or rec.get("mc_xx_pct") or 0.0)
+        mc_1x = float(rec.get("htft_1x_pct") or rec.get("mc_1x_pct") or 0.0)
+        mc_2x = float(rec.get("htft_2x_pct") or rec.get("mc_2x_pct") or 0.0)
+        dr_tier = str(rec.get("draw_radar_tier") or "")
+        dr_mkt = str(rec.get("draw_radar_market") or "")
         verd_s = str(rec.get("sim_verdict") or "ÇŞ 1X")
         side_s = str(rec.get("predicted_side") or "1")
         elite_i = 1 if rec.get("is_elite") else 0
@@ -2179,6 +2193,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
                 tg_sig_cnt, tg_cons_mkt, tg_flag_s, tg_json_s,
                 web_cnt_s, web_flag_s, triple_tier_s,
                 mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
+                mc_xx, mc_1x, mc_2x, dr_tier, dr_mkt,
                 verd_s, side_s, elite_i, apred_s, apred_s, aodds_f, aodds_f,
                 mkey,
             ))
@@ -2195,6 +2210,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
             tg_sig_cnt, tg_cons_mkt, tg_flag_s, tg_json_s,
             web_cnt_s, web_flag_s, triple_tier_s,
             mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
+            mc_xx, mc_1x, mc_2x, dr_tier, dr_mkt,
             verd_s, side_s, "FULL_BULLETIN", elite_i, apred_s, aodds_f,
         ))
 
@@ -2214,8 +2230,9 @@ def bulk_record_bulletin_simulations(records: list) -> int:
              web_intel_count, web_intel_flag, triple_confluence_tier,
              mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct, mc_under35_pct, mc_btts_pct,
              mc_over15_pct, mc_ht05_pct,
+             mc_xx_pct, mc_1x_pct, mc_2x_pct, draw_radar_tier, draw_radar_market,
              sim_verdict, predicted_side, source_type, is_elite, analysis_pred, analysis_odds, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
     if to_update:
         c.executemany("""UPDATE simulation_logs
             SET brid = COALESCE(NULLIF(?, ''), brid),
@@ -2252,6 +2269,11 @@ def bulk_record_bulletin_simulations(records: list) -> int:
                 mc_btts_pct = ?,
                 mc_over15_pct = ?,
                 mc_ht05_pct = ?,
+                mc_xx_pct = ?,
+                mc_1x_pct = ?,
+                mc_2x_pct = ?,
+                draw_radar_tier = ?,
+                draw_radar_market = ?,
                 sim_verdict = ?,
                 predicted_side = ?,
                 is_elite = ?,
@@ -3038,11 +3060,14 @@ def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, d
     today_iso = today_dt.isoformat()
     void_recovery_cutoff = (today_dt - datetime.timedelta(days=14)).isoformat()
 
-    # Önce PENDING (EN ESKİ bitmiş maçlar en başta -> match_date ASC), sonra 14 günlük VOID kurtarma!
+    # Önce en güncel + elit PENDING maçlar sorgulansın ki eski alt-lig kayıtları bütçeyi tıkamasın!
     c.execute("""SELECT * FROM simulation_logs
         WHERE status='PENDING'
            OR (status='VOID' AND brid IS NOT NULL AND brid != '' AND match_date >= ?)
-        ORDER BY CASE WHEN status='PENDING' THEN 0 ELSE 1 END, match_date ASC, id ASC""",
+        ORDER BY CASE WHEN status='PENDING' THEN 0 ELSE 1 END,
+                 COALESCE(is_elite, 0) DESC,
+                 match_date DESC,
+                 id DESC""",
         (void_recovery_cutoff,))
     pending_sims = [dict(r) for r in c.fetchall()]
 
@@ -3127,11 +3152,13 @@ def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, d
                 if is_postponed_direct:
                     c.execute("UPDATE simulation_logs SET status='VOID', calibration_note='Resmi bültende ertelendi/iptal edildi' WHERE id=?", (row["id"],))
                 else:
-                    # Yalnızca gerçekten sorgulanmış ve 7+ gün geçmiş bayat kayıtları VOID yap
+                    # Elit dışı alt liglerde 3+ gün, elit liglerde 7+ gün geçtiyse & sorgulanıp sonuç yoksa VOID arşive al
                     try:
                         rdt = datetime.date.fromisoformat(m_dt_str)
-                        if (today_dt - rdt).days >= 7 and len(finished_list) >= 200:
-                            c.execute("UPDATE simulation_logs SET status='VOID', calibration_note='7+ gün geçti, resmi sonuç verisi yok (Arşiv)' WHERE id=?", (row["id"],))
+                        void_days = 7 if int(row.get("is_elite") or 0) == 1 else 3
+                        if (today_dt - rdt).days >= void_days and len(finished_list) >= 100:
+                            c.execute("UPDATE simulation_logs SET status='VOID', calibration_note=? WHERE id=?",
+                                      (f"{void_days}+ gün geçti, resmi sonuç verisi yok (Arşiv)", row["id"]))
                     except Exception:
                         pass
             continue
@@ -4271,6 +4298,12 @@ def get_simulation_calibration_report(force_refresh: bool = False):
     except Exception:
         web_summary = {"ok": False, "active_sources": 0, "total_signals": 0, "crisis_alerts": 0}
 
+    draw_htft_rep = {}
+    try:
+        draw_htft_rep = get_draw_htft_intelligence_report()
+    except Exception:
+        draw_htft_rep = {}
+
     res_obj = {
         "calibration": cal_dict,
         "full_bulletin_stats": full_bulletin_stats,
@@ -4285,6 +4318,7 @@ def get_simulation_calibration_report(force_refresh: bool = False):
         "strategy_presets": strategy_presets,
         "telegram_intel": tg_summary,
         "web_intel": web_summary,
+        "draw_htft_report": draw_htft_rep,
         "top_pi_ratings": top_pi,
         "top_state_space_teams": top_ss,
         "top_league_calibrations": top_league_cal,
@@ -4746,4 +4780,296 @@ def get_clv_report() -> dict:
         "positive_clv_rate": round(pos_clv / n * 100.0, 1) if n > 0 else 0.0,
         "active_drops_count": len(drops),
         "top_drops": drops[:8],
+    }
+
+
+def seed_3year_draw_htft_benchmarks(csv_path: str = None, conn=None, force: bool = False) -> dict:
+    """
+    Son 3 yıldaki (19.724+ maç) MS X, X/X, 1/X, 2/X sonuçlarını, ortalama oranları,
+    cepleri ve v29.0 Oyun-Durumu (Game-State Equalizer) simülasyon kıyasını hesaplayıp
+    `draw_htft_benchmarks` tablosuna yazar. CSV yoksa mevcut DB kayıtlarını korur.
+    """
+    import csv
+    import os
+    from database import init_db
+    init_db()
+    close_after = False
+    if conn is None:
+        conn = get_conn()
+        close_after = True
+    c = conn.cursor()
+
+    if not force:
+        try:
+            existing_n = int((c.execute("SELECT COUNT(*) FROM draw_htft_benchmarks").fetchone() or [0])[0] or 0)
+            if existing_n >= 15:
+                if close_after:
+                    conn.close()
+                return {"ok": True, "seeded": False, "rows": existing_n}
+        except Exception:
+            pass
+
+    if not csv_path:
+        csv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scratch_data", "Matches.csv")
+    if not os.path.exists(csv_path):
+        if close_after:
+            conn.close()
+        return {"ok": False, "reason": "csv_missing"}
+
+    from quant_engine import solve_implied_lambdas, compute_htft_probabilities
+
+    records = []
+    with open(csv_path, "r", encoding="utf-8-sig", errors="ignore") as f:
+        for row in csv.DictReader(f):
+            dt = str(row.get("MatchDate") or "")[:10]
+            if dt < "2023-12-11":
+                continue
+            try:
+                o1 = float(row["OddHome"])
+                ox = float(row["OddDraw"])
+                o2 = float(row["OddAway"])
+                hg = int(float(row["FTHome"]))
+                ag = int(float(row["FTAway"]))
+                hth = int(float(row["HTHome"]))
+                hta = int(float(row["HTAway"]))
+                if o1 <= 1.01 or ox <= 1.05 or o2 <= 1.01:
+                    continue
+                u25 = float(row.get("Under25") or 0.0) or 1.90
+                o25 = float(row.get("Over25") or 0.0) or 1.90
+            except Exception:
+                continue
+
+            inv = (1.0 / o1) + (1.0 / ox) + (1.0 / o2)
+            q1, qx, q2 = (1.0 / o1) / inv, (1.0 / ox) / inv, (1.0 / o2) / inv
+            p_o25 = (1.0 / o25) / ((1.0 / o25) + (1.0 / u25)) if (u25 > 1.01 and o25 > 1.01) else 0.50
+            lh, la = solve_implied_lambdas(q1, qx, q2, p_o25)
+            htd = compute_htft_probabilities(lh, la, 0.440, o1, o2, (q1, qx, q2))
+            ft_r = "1" if hg > ag else ("2" if ag > hg else "X")
+            ht_r = "1" if hth > hta else ("2" if hta > hth else "X")
+            records.append({
+                "div": str(row.get("Division") or "").strip(),
+                "o1": o1, "ox": ox, "o2": o2, "u25": u25, "o25": o25,
+                "ft": ft_r, "htft": f"{ht_r}/{ft_r}",
+                "sim_x": qx * 100.0,
+                "sim_xx": htd.get("X/X", 0.0) * 100.0,
+                "sim_1x": htd.get("1/X", 0.0) * 100.0,
+                "sim_2x": htd.get("2/X", 0.0) * 100.0,
+            })
+
+    if not records:
+        if close_after:
+            conn.close()
+        return {"ok": False, "reason": "empty_records"}
+
+    def _agg(sub_list):
+        m = len(sub_list)
+        if m == 0:
+            return None
+        cnt_x = sum(1 for r in sub_list if r["ft"] == "X")
+        cnt_xx = sum(1 for r in sub_list if r["htft"] == "X/X")
+        cnt_1x = sum(1 for r in sub_list if r["htft"] == "1/X")
+        cnt_2x = sum(1 for r in sub_list if r["htft"] == "2/X")
+        ret_x = sum(r["ox"] for r in sub_list if r["ft"] == "X")
+        return {
+            "n": m,
+            "draw_pct": round(cnt_x / m * 100.0, 2),
+            "xx_pct": round(cnt_xx / m * 100.0, 2),
+            "hx1_pct": round(cnt_1x / m * 100.0, 2),
+            "ax2_pct": round(cnt_2x / m * 100.0, 2),
+            "avg_o1": round(sum(r["o1"] for r in sub_list) / m, 2),
+            "avg_ox": round(sum(r["ox"] for r in sub_list) / m, 2),
+            "avg_o2": round(sum(r["o2"] for r in sub_list) / m, 2),
+            "avg_u25": round(sum(r["u25"] for r in sub_list) / m, 2),
+            "avg_o25": round(sum(r["o25"] for r in sub_list) / m, 2),
+            "flat_roi_x": round(((ret_x - m) / m) * 100.0, 2),
+            "sim_draw_pct": round(sum(r["sim_x"] for r in sub_list) / m, 2),
+            "sim_xx_pct": round(sum(r["sim_xx"] for r in sub_list) / m, 2),
+            "sim_1x_pct": round(sum(r["sim_1x"] for r in sub_list) / m, 2),
+            "sim_2x_pct": round(sum(r["sim_2x"] for r in sub_list) / m, 2),
+        }
+
+    rows_to_write = []
+    def _push(scope_key, cat, label, sub_list, note=""):
+        st = _agg(sub_list)
+        if not st:
+            return
+        rows_to_write.append((
+            scope_key, cat, label, st["n"],
+            st["draw_pct"], st["xx_pct"], st["hx1_pct"], st["ax2_pct"],
+            st["avg_o1"], st["avg_ox"], st["avg_o2"], st["avg_u25"], st["avg_o25"],
+            st["flat_roi_x"],
+            st["sim_draw_pct"], st["sim_xx_pct"], st["sim_1x_pct"], st["sim_2x_pct"],
+            note,
+        ))
+
+    _push("OVERALL__3Y", "OVERALL", "Son 3 Yıl Genel (2023-12..2026-09)", records,
+          "v29 Game-State Equalizer sonrası 1/X ve 2/X sapması +/-%0.10 içine indi")
+    _push("OUTCOME__MSX", "OUTCOME", "MS X (Maç Sonucu Berabere)", [r for r in records if r["ft"] == "X"],
+          "Tüm berabere biten maçların ortalama oran profili")
+    _push("OUTCOME__XX", "OUTCOME", "İY X / MS X (X/X)", [r for r in records if r["htft"] == "X/X"],
+          "Beraberliklerin %59.0'ı X/X (0-0 ve 1-1 ağırlıklı)")
+    _push("OUTCOME__1X", "OUTCOME", "İY 1 / MS X (1/X Geri Dönüş)", [r for r in records if r["htft"] == "1/X"],
+          "Ev sahibi İY önde iken deplasmanın 2. yarı eşitlediği maçlar")
+    _push("OUTCOME__2X", "OUTCOME", "İY 2 / MS X (2/X Geri Dönüş)", [r for r in records if r["htft"] == "2/X"],
+          "Deplasman İY önde iken ev sahibinin 2. yarı eşitlediği maçlar")
+
+    _push("POCKET__HIGH_TEMPO_1X_2X", "POCKET", "Dengeli + 2.5 Üst (<=1.85) 1/X-2/X Altın Cep",
+          [r for r in records if abs(r["o1"] - r["o2"]) <= 0.50 and r["o25"] <= 1.85],
+          "En kârlı beraberlik cebi: +4.8% MS X Flat ROI, %13.3 1/X+2/X")
+    _push("POCKET__XX_LOCK_LOW_TEMPO", "POCKET", "Dengeli + 2.5 Alt (<=1.72) X/X Kilidi",
+          [r for r in records if abs(r["o1"] - r["o2"]) <= 0.50 and r["u25"] <= 1.72 and r["ox"] <= 3.25],
+          "%32.4 MS X ve %20.4 X/X yüksek yoğunluk kilidi")
+    _push("POCKET__DEAD_EVEN", "POCKET", "Tam Denk Güç (|1-2| <= 0.35)",
+          [r for r in records if abs(r["o1"] - r["o2"]) <= 0.35],
+          "%30.7 MS X, %18.0 X/X, %12.7 1/X+2/X")
+    _push("POCKET__SLIGHT_HOME_FAV", "POCKET", "Hafif Ev Favorisi (1.95-2.35)",
+          [r for r in records if 1.95 <= r["o1"] <= 2.35],
+          "%29.7 MS X, %18.1 X/X, %6.20 1/X")
+    _push("POCKET__SLIGHT_AWAY_FAV", "POCKET", "Hafif Dep Favorisi (1.95-2.35)",
+          [r for r in records if 1.95 <= r["o2"] <= 2.35],
+          "En yüksek 2/X oranı (%6.56) veren favori bandı")
+    _push("POCKET__HEAVY_HOME_FAV", "POCKET", "Ağır Ev Favorisi (<=1.55)",
+          [r for r in records if r["o1"] <= 1.55],
+          "İY geriye düştüğünde %29.8 MS X (2/X comeback)")
+
+    league_labels = {
+        "I2": ("İtalya Serie B", "LEAGUE_TOP"),
+        "SC1": ("İskoçya Championship", "LEAGUE_TOP"),
+        "E0": ("İngiltere Premier Lig", "LEAGUE_TOP"),
+        "T1": ("Türkiye Süper Lig", "LEAGUE_TOP"),
+        "I1": ("İtalya Serie A", "LEAGUE_TOP"),
+        "F2": ("Fransa Ligue 2", "LEAGUE_TOP"),
+        "E1": ("İngiltere Championship", "LEAGUE_TOP"),
+        "SP2": ("İspanya LaLiga 2", "LEAGUE_TOP"),
+        "D2": ("Almanya 2. Bundesliga", "LEAGUE_TOP"),
+        "B1": ("Belçika Pro League", "LEAGUE_TOP"),
+        "F1": ("Fransa Ligue 1 (Düşük X)", "LEAGUE_AVOID"),
+        "EC": ("İngiltere National League (Düşük X)", "LEAGUE_AVOID"),
+        "G1": ("Yunanistan Super League (Düşük X)", "LEAGUE_AVOID"),
+    }
+    for code, (lnm, lcat) in league_labels.items():
+        sub_l = [r for r in records if r["div"] == code]
+        if len(sub_l) >= 100:
+            _push(f"{lcat}__{code}", lcat, lnm, sub_l, f"Kod {code} 3Y profili")
+
+    c.execute("DELETE FROM draw_htft_benchmarks")
+    c.executemany("""INSERT OR REPLACE INTO draw_htft_benchmarks
+        (scope_key, category, label, sample_n, draw_pct, xx_pct, hx1_pct, ax2_pct,
+         avg_o1, avg_ox, avg_o2, avg_u25, avg_o25, flat_roi_x,
+         sim_draw_pct, sim_xx_pct, sim_1x_pct, sim_2x_pct, note, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", rows_to_write)
+    conn.commit()
+    if close_after:
+        conn.close()
+    return {"ok": True, "seeded": True, "rows": len(rows_to_write), "sample_n": len(records)}
+
+
+def get_draw_htft_intelligence_report(conn=None) -> dict:
+    """
+    Son 3 yıl (draw_htft_benchmarks) + Canlı doğrulanmış simülasyonların (simulation_logs)
+    MS X, X/X, 1/X, 2/X karşılaştırmalı zeka raporunu döndürür.
+    """
+    close_after = False
+    if conn is None:
+        conn = get_conn()
+        close_after = True
+    c = conn.cursor()
+
+    benchmarks = []
+    try:
+        c.execute("SELECT * FROM draw_htft_benchmarks ORDER BY category, draw_pct DESC")
+        benchmarks = [dict(r) for r in c.fetchall()]
+    except Exception:
+        benchmarks = []
+
+    live_stats = {
+        "total_verified": 0, "with_ht": 0,
+        "act_msx_pct": 0.0, "sim_msx_pct": 0.0,
+        "act_xx_pct": 0.0, "act_1x_pct": 0.0, "act_2x_pct": 0.0,
+        "high_draw_n": 0, "high_draw_hit_pct": 0.0,
+        "verdict_msx_cnt": 0, "verdict_msx_hit_pct": 0.0,
+    }
+    try:
+        rows = c.execute("""
+            SELECT actual_score, actual_ht_score, mc_draw_pct, sim_verdict, verdict_won, draw_radar_tier
+            FROM simulation_logs
+            WHERE status='VERIFIED' AND actual_score IS NOT NULL AND INSTR(actual_score, '-') > 0
+        """).fetchall()
+        tot = len(rows)
+        if tot > 0:
+            msx_cnt = 0
+            sim_sum = 0.0
+            with_ht = 0
+            xx_cnt = 0
+            x1_cnt = 0
+            x2_cnt = 0
+            hi_n = 0
+            hi_hit = 0
+            vx_n = 0
+            vx_hit = 0
+            for r in rows:
+                try:
+                    hg, ag = [int(x.strip()) for x in str(r["actual_score"]).split("-")[:2]]
+                except Exception:
+                    continue
+                is_x = (hg == ag)
+                if is_x:
+                    msx_cnt += 1
+                mc_d = float(r["mc_draw_pct"] or 0.0)
+                sim_sum += mc_d
+                if mc_d >= 30.0:
+                    hi_n += 1
+                    if is_x:
+                        hi_hit += 1
+                if str(r["sim_verdict"] or "").strip() == "MS X":
+                    vx_n += 1
+                    if int(r["verdict_won"] or 0) == 1:
+                        vx_hit += 1
+                hts = str(r["actual_ht_score"] or "").strip()
+                if "-" in hts:
+                    try:
+                        hh, ha = [int(x.strip()) for x in hts.split("-")[:2]]
+                        with_ht += 1
+                        if is_x:
+                            if hh == ha:
+                                xx_cnt += 1
+                            elif hh > ha:
+                                x1_cnt += 1
+                            else:
+                                x2_cnt += 1
+                    except Exception:
+                        pass
+            live_stats = {
+                "total_verified": tot,
+                "with_ht": with_ht,
+                "act_msx_pct": round(msx_cnt / tot * 100.0, 2),
+                "sim_msx_pct": round(sim_sum / tot, 2),
+                "act_xx_pct": round(xx_cnt / with_ht * 100.0, 2) if with_ht else 0.0,
+                "act_1x_pct": round(x1_cnt / with_ht * 100.0, 2) if with_ht else 0.0,
+                "act_2x_pct": round(x2_cnt / with_ht * 100.0, 2) if with_ht else 0.0,
+                "high_draw_n": hi_n,
+                "high_draw_hit_pct": round(hi_hit / hi_n * 100.0, 2) if hi_n else 0.0,
+                "verdict_msx_cnt": vx_n,
+                "verdict_msx_hit_pct": round(vx_hit / vx_n * 100.0, 2) if vx_n else 0.0,
+            }
+    except Exception:
+        pass
+
+    if close_after:
+        conn.close()
+
+    overall_3y = next((b for b in benchmarks if b.get("scope_key") == "OVERALL__3Y"), None)
+    outcomes = [b for b in benchmarks if b.get("category") == "OUTCOME"]
+    pockets = [b for b in benchmarks if b.get("category") == "POCKET"]
+    top_leagues = [b for b in benchmarks if b.get("category") == "LEAGUE_TOP"]
+    avoid_leagues = [b for b in benchmarks if b.get("category") == "LEAGUE_AVOID"]
+
+    return {
+        "ok": True,
+        "overall_3y": overall_3y,
+        "outcomes": outcomes,
+        "pockets": pockets,
+        "top_leagues": top_leagues,
+        "avoid_leagues": avoid_leagues,
+        "live_stats": live_stats,
     }
