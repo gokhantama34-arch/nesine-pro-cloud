@@ -60,6 +60,7 @@ from quant_engine import (
     devig_1x2,
     devig_two_way,
     solve_implied_lambdas,
+    evaluate_draw_and_htft_radar,
 )
 try:
     from telegram_intel import (
@@ -935,6 +936,18 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             apex90_cnt += 1
         elif sig_o["tier"] == "STRONG_SIGNAL":
             strong_cnt += 1
+        r_b = m.get("rates") or {}
+        dr_o = evaluate_draw_and_htft_radar(
+            float(m.get("odd_1") or r_b.get("1") or 0.0),
+            float(m.get("odd_x") or r_b.get("X") or 0.0),
+            float(m.get("odd_2") or r_b.get("2") or 0.0),
+            float(m.get("odd_u25") or r_b.get("Alt") or 0.0),
+            float(m.get("odd_o25") or r_b.get("Üst") or 0.0),
+            league=lg_str,
+            sim_probs=sim_o,
+            rates=r_b,
+        )
+        sim_o["draw_radar"] = dr_o
         sim_o["knn_analog"] = knn_a
         sim_o["selective_signal"] = sig_o
         if tg_m:
@@ -983,16 +996,21 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
             "web_intel_count": web_cnt_s,
             "web_intel_flag": web_flag_s,
             "triple_confluence_tier": triple_tier_s,
+            "draw_radar_tier": str(dr_o.get("tier") or ""),
+            "draw_radar_market": str(dr_o.get("best_draw_market") or ""),
             **sim_o,
         })
 
     newly_added = bulk_record_bulletin_simulations(records)
     sim_map = {}
+    draw_radar_cnt = 0
     for m, sim_o in zip(eligible_matches, sim_outputs):
         code_k = str(m.get("code") or "")
         if code_k:
             sim_map[code_k] = sim_o
         m["bulk_sim"] = sim_o
+        if (sim_o.get("draw_radar") or {}).get("tier"):
+            draw_radar_cnt += 1
 
     _BULLETIN_CACHE["sim_map"] = sim_map
     return {
@@ -1000,6 +1018,7 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
         "newly_captured": newly_added,
         "apex90_count": apex90_cnt,
         "strong_signal_count": strong_cnt,
+        "draw_radar_count": draw_radar_cnt,
         "runs_per_match": runs_per_match,
         "total_virtual_matches": len(records) * runs_per_match,
         "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
@@ -1214,6 +1233,7 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
             "newly_captured": real_new_cap,
             "apex90_count": int(cap_res.get("apex90_count") or 0),
             "strong_signal_count": int(cap_res.get("strong_signal_count") or 0),
+            "draw_radar_count": int(cap_res.get("draw_radar_count") or 0),
             "newly_verified": real_new_ver,
             "newly_learned_matches": real_new_lrn,
             "total_verified": fb.get("total_verified", 0),
@@ -1243,10 +1263,10 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
                 for x in top_lessons
             ) or "• Yeni kritik hata yok"
             tg_msg = (
-                f"🤖 *NESİNE PRO v27.0 — 30 DK OTONOM DÖNGÜ*\n"
+                f"🤖 *NESİNE PRO v29.0 — OTONOM QUANT DÖNGÜ*\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📡 *Bülten:* {summary['simulated_count']} maç simüle (+{summary['newly_captured']} yeni)\n"
-                f"💎 *%90+ Seçici Sinyal:* {summary['apex90_count']} maç (Güçlü: {summary['strong_signal_count']})\n"
+                f"💎 *%90+ Seçici Sinyal:* {summary['apex90_count']} maç (Güçlü: {summary['strong_signal_count']}) • ⚖️ *Beraberlik/İY-MS:* {summary['draw_radar_count']}\n"
                 f"🛰️ *Telegram Ağı:* {summary['tg_active_sources']} kanal ({summary['tg_sharp_sources']} Sharp) • +{summary['tg_matched_signals']} sinyal • +{summary['tg_verified_now']} doğrulama\n"
                 f"🌐 *Web/Medya/Editör:* {summary['web_active_sources']} kaynak • +{summary['web_matched_signals']} sinyal • {summary['web_crisis_alerts']} kriz • +{summary['web_verified_now']} doğrulama\n"
                 f"🔎 *Doğrulama:* +{summary['newly_verified']} sim • +{summary['newly_learned_matches']} arşiv maçı\n"
@@ -2712,6 +2732,10 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         web_intel=web_an,
     )
     triple_an = compute_triple_confluence(pred, "", tg_an, web_an, pred_fallback=pred)
+    draw_radar_an = evaluate_draw_and_htft_radar(
+        o1, ox, o2, u25, o25, league=league,
+        sim_probs=cal_1x2_pb, htft_probs=quant.get("htft_probs"), rates=r,
+    )
 
     # Tekrarlı kuralları temizle
     unique_triggered = []
@@ -2734,6 +2758,7 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "telegram_intel": tg_an,
         "web_intel": web_an,
         "triple_confluence": triple_an,
+        "draw_radar": draw_radar_an,
         "tier_label": tier_info["tier_label"],
         "rule_id": rule_id,
         "rule_code": f"KURAL-{rule_id:02d}",
@@ -4719,6 +4744,21 @@ def simulate_match_engine(payload):
         web_intel=web_sim,
     )
     triple_sim = compute_triple_confluence(sim_verdict, f"{cur_h}-{cur_a}", tg_sim, web_sim)
+    draw_radar_sim = evaluate_draw_and_htft_radar(
+        float(sim_rates.get("1") or payload.get("o1") or 0.0),
+        float(sim_rates.get("X") or payload.get("ox") or 0.0),
+        float(sim_rates.get("2") or payload.get("o2") or 0.0),
+        float(sim_rates.get("Alt") or payload.get("u25") or 0.0),
+        float(sim_rates.get("Üst") or payload.get("o25") or 0.0),
+        league=league,
+        sim_probs={
+            "mc_draw_pct": mc_draw_pct,
+            "htft_xx_pct": sim_mc.get("htft_xx_pct", 0.0),
+            "htft_1x_pct": sim_mc.get("htft_1x_pct", 0.0),
+            "htft_2x_pct": sim_mc.get("htft_2x_pct", 0.0),
+        },
+        rates=sim_rates,
+    )
 
     result_dict = {
         "ok": True,
@@ -4767,6 +4807,7 @@ def simulate_match_engine(payload):
         "telegram_intel": tg_sim,
         "web_intel": web_sim,
         "triple_confluence": triple_sim,
+        "draw_radar": draw_radar_sim,
         "disclaimer": PLAYBOOK04_DISCLAIMER,
         "active_temperature": active_temp,
         "calibration": cal,
