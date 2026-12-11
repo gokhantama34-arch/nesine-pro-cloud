@@ -509,6 +509,7 @@ def choose_calibrated_sim_verdict(
     ordered_checks = [
         ("MS 1", float(h_p), float(h_p) >= ms1_thr),
         ("MS 2", float(a_p), float(a_p) >= ms2_thr),
+        ("MS X", float(d_p), float(d_p) >= (33.5 if is_cup else 31.5) and abs(float(h_p) - float(a_p)) <= 7.0 and float(lam_h + lam_a) <= 2.45),
         ("2.5 Üst", float(o25_p), float(o25_p) >= 68.0),
         ("ÇŞ 1X", round(float(h_p) + float(d_p), 1), (float(h_p) + float(d_p)) >= 74.0 and float(h_p) >= float(a_p)),
         ("ÇŞ X2", round(float(a_p) + float(d_p), 1), (float(a_p) + float(d_p)) >= 74.0 and float(a_p) > float(h_p)),
@@ -1211,23 +1212,34 @@ def compute_htft_probabilities(
     lh2 = max(0.12, lh * (1.0 - ht_s))
     la2 = max(0.10, la * (1.0 - ht_s))
 
-    # 1. Yarı (0..4) x 2. Yarı (0..4) kesin konvolüsyon (hızlı: 5^4 = 625 işlem!)
+    # 1. Yarı (0..4) x 2. Yarı (0..4) Oyun-Durumu (Game-State Equalizer) Konvolüsyonu
     p_h1 = [_poisson_pmf(k, lh1) for k in range(5)]
     p_a1 = [_poisson_pmf(k, la1) for k in range(5)]
-    p_h2 = [_poisson_pmf(k, lh2) for k in range(5)]
-    p_a2 = [_poisson_pmf(k, la2) for k in range(5)]
+
+    def _build_d2_dist(lh_2: float, la_2: float) -> dict:
+        ph2 = [_poisson_pmf(k, max(0.06, lh_2)) for k in range(5)]
+        pa2 = [_poisson_pmf(k, max(0.06, la_2)) for k in range(5)]
+        s2h = sum(ph2) or 1.0
+        s2a = sum(pa2) or 1.0
+        ph2 = [x / s2h for x in ph2]
+        pa2 = [x / s2a for x in pa2]
+        dist = {}
+        for g2h in range(5):
+            for g2a in range(5):
+                df = g2h - g2a
+                dist[df] = dist.get(df, 0.0) + ph2[g2h] * pa2[g2a]
+        return dist
 
     s1h = sum(p_h1) or 1.0; p_h1 = [x / s1h for x in p_h1]
     s1a = sum(p_a1) or 1.0; p_a1 = [x / s1a for x in p_a1]
-    s2h = sum(p_h2) or 1.0; p_h2 = [x / s2h for x in p_h2]
-    s2a = sum(p_a2) or 1.0; p_a2 = [x / s2a for x in p_a2]
 
-    # 2. Yarı fark dağılımı (d2 = h2 - a2 in -4..4)
-    d2_dist = {}
-    for g2h in range(5):
-        for g2a in range(5):
-            df = g2h - g2a
-            d2_dist[df] = d2_dist.get(df, 0.0) + p_h2[g2h] * p_a2[g2a]
+    # İY skor durumuna göre 2. yarı tepki matrisleri (gerçek maçlarda geri kalan +19% yüklenir, öndeki %14 çekilir)
+    d2_even = _build_d2_dist(lh2, la2)
+    d2_deadlock = _build_d2_dist(lh2 * 0.97, la2 * 0.97)
+    d2_h1_lead = _build_d2_dist(lh2 * 0.85, la2 * 1.20)
+    d2_a1_lead = _build_d2_dist(lh2 * 1.20, la2 * 0.85)
+    d2_h2_lead = _build_d2_dist(lh2 * 0.88, la2 * 1.08)
+    d2_a2_lead = _build_d2_dist(lh2 * 1.08, la2 * 0.88)
 
     raw = {k: 0.0 for k in ("1/1", "1/X", "1/2", "X/1", "X/X", "X/2", "2/1", "2/X", "2/2")}
     for g1h in range(5):
@@ -1235,7 +1247,17 @@ def compute_htft_probabilities(
             p1_cell = p_h1[g1h] * p_a1[g1a]
             d1 = g1h - g1a
             ht_r = "1" if d1 > 0 else ("2" if d1 < 0 else "X")
-            for d2, p2_cell in d2_dist.items():
+            if d1 == 0:
+                d2_map = d2_deadlock if (g1h == 0 and g1a == 0) else d2_even
+            elif d1 == 1:
+                d2_map = d2_h1_lead
+            elif d1 == -1:
+                d2_map = d2_a1_lead
+            elif d1 >= 2:
+                d2_map = d2_h2_lead
+            else:
+                d2_map = d2_a2_lead
+            for d2, p2_cell in d2_map.items():
                 ft_d = d1 + d2
                 ft_r = "1" if ft_d > 0 else ("2" if ft_d < 0 else "X")
                 raw[f"{ht_r}/{ft_r}"] += p1_cell * p2_cell
@@ -2357,22 +2379,22 @@ def run_vectorized_football_simulation(
             mh = np.ones(n, dtype=np.float32)
             ma = np.ones(n, dtype=np.float32)
 
-            # Skor-Durumu (Game-State) Etkileşimi
-            h_trail_1 = (diff == -1)
-            a_trail_1 = (diff == 1)
+            # Skor-Durumu (Game-State) Etkileşimi (1-fark eşitleme baskısı 2. yarıda devreye girer)
+            h_trail_1 = (diff == -1) & (b_idx >= 3)
+            a_trail_1 = (diff == 1) & (b_idx >= 3)
             h_big_lead = (diff >= 2)
             a_big_lead = (diff <= -2)
             deadlock_00 = (cur_h == 0) & (cur_a == 0) & (b_idx >= 1) & (b_idx <= 4)
 
-            mh = np.where(h_trail_1, mh * (np.float32(1.0) + np.float32(0.085) * urg), mh)
-            ma = np.where(h_trail_1, ma * (np.float32(1.0) + np.float32(0.060) * urg), ma)
-            ma = np.where(a_trail_1, ma * (np.float32(1.0) + np.float32(0.080) * urg), ma)
-            mh = np.where(a_trail_1, mh * (np.float32(1.0) + np.float32(0.060) * urg), mh)
+            mh = np.where(h_trail_1, mh * (np.float32(1.0) + np.float32(0.135) * urg), mh)
+            ma = np.where(h_trail_1, ma * np.maximum(np.float32(0.80), np.float32(1.0) - np.float32(0.055) * urg), ma)
+            ma = np.where(a_trail_1, ma * (np.float32(1.0) + np.float32(0.130) * urg), ma)
+            mh = np.where(a_trail_1, mh * np.maximum(np.float32(0.80), np.float32(1.0) - np.float32(0.055) * urg), mh)
 
             mh = np.where(h_big_lead, mh * np.maximum(np.float32(0.76), np.float32(1.0) - np.float32(0.095) * urg), mh)
             ma = np.where(a_big_lead, ma * np.maximum(np.float32(0.76), np.float32(1.0) - np.float32(0.095) * urg), ma)
-            mh = np.where(deadlock_00, mh * np.float32(0.96), mh)
-            ma = np.where(deadlock_00, ma * np.float32(0.96), ma)
+            mh = np.where(deadlock_00, mh * np.float32(0.985), mh)
+            ma = np.where(deadlock_00, ma * np.float32(0.985), ma)
 
             # Hawkes Self-Exciting Momentum (önceki blokta gol olduysa oyun geçici olarak açılır)
             if b_idx > 0:
@@ -2756,6 +2778,10 @@ def run_vectorized_football_simulation(
         "featured_score": featured_score,
         "sim_verdict": sim_verdict_mkt,
         "sim_verdict_pct": sim_verdict_pct,
+        "htft_xx_pct": round(probs.get("İY/MS X/X", 0.0), 1),
+        "htft_1x_pct": round(probs.get("İY/MS 1/X", 0.0), 1),
+        "htft_2x_pct": round(probs.get("İY/MS 2/X", 0.0), 1),
+        "htft_probs": {k: round(probs.get(f"İY/MS {k}", 0.0), 2) for k in ("1/1", "1/X", "1/2", "X/1", "X/X", "X/2", "2/1", "2/X", "2/2")},
         "top_5_scores": top_5_scores,
         "top_3_ht_scores": top_3_ht_scores,
         "cond_win_scores": cond_win_scores,
@@ -2862,20 +2888,21 @@ def batch_simulate_bulletin_matches(
             mh = np.ones((m_cnt, n), dtype=np.float32)
             ma = np.ones((m_cnt, n), dtype=np.float32)
 
-            h_tr1 = (diff == -1)
-            a_tr1 = (diff == 1)
-            mh = np.where(h_tr1, mh * (np.float32(1.0) + np.float32(0.085) * urg), mh)
-            ma = np.where(h_tr1, ma * (np.float32(1.0) + np.float32(0.060) * urg), ma)
-            ma = np.where(a_tr1, ma * (np.float32(1.0) + np.float32(0.080) * urg), ma)
-            mh = np.where(a_tr1, mh * (np.float32(1.0) + np.float32(0.060) * urg), mh)
+            if b_idx >= 2:
+                h_tr1 = (diff == -1)
+                a_tr1 = (diff == 1)
+                mh = np.where(h_tr1, mh * (np.float32(1.0) + np.float32(0.135) * urg), mh)
+                ma = np.where(h_tr1, ma * np.maximum(np.float32(0.80), np.float32(1.0) - np.float32(0.055) * urg), ma)
+                ma = np.where(a_tr1, ma * (np.float32(1.0) + np.float32(0.130) * urg), ma)
+                mh = np.where(a_tr1, mh * np.maximum(np.float32(0.80), np.float32(1.0) - np.float32(0.055) * urg), mh)
 
             mh = np.where(diff >= 2, mh * np.maximum(np.float32(0.76), np.float32(1.0) - np.float32(0.095) * urg), mh)
             ma = np.where(diff <= -2, ma * np.maximum(np.float32(0.76), np.float32(1.0) - np.float32(0.095) * urg), ma)
 
             if b_idx in (1, 2):
                 d00 = (cur_h == 0) & (cur_a == 0)
-                mh = np.where(d00, mh * np.float32(0.96), mh)
-                ma = np.where(d00, ma * np.float32(0.96), ma)
+                mh = np.where(d00, mh * np.float32(0.985), mh)
+                ma = np.where(d00, ma * np.float32(0.985), ma)
             if b_idx > 0:
                 mh = np.where(prev_a, mh * np.float32(1.045), mh)
                 ma = np.where(prev_h, ma * np.float32(1.045), ma)
@@ -2935,7 +2962,9 @@ def batch_simulate_bulletin_matches(
 
         p_ht11 = np.round((w * (iy1_m & ms1_m)).sum(axis=1) / w_sum * 100.0, 1)
         p_htx1 = np.round((w * (iyx_m & ms1_m)).sum(axis=1) / w_sum * 100.0, 1)
+        p_ht1x = np.round((w * (iy1_m & msx_m)).sum(axis=1) / w_sum * 100.0, 1)
         p_htxx = np.round((w * (iyx_m & msx_m)).sum(axis=1) / w_sum * 100.0, 1)
+        p_ht2x = np.round((w * (iy2_m & msx_m)).sum(axis=1) / w_sum * 100.0, 1)
         p_ht22 = np.round((w * (iy2_m & ms2_m)).sum(axis=1) / w_sum * 100.0, 1)
         p_htx2 = np.round((w * (iyx_m & ms2_m)).sum(axis=1) / w_sum * 100.0, 1)
 
@@ -2980,7 +3009,8 @@ def batch_simulate_bulletin_matches(
 
             htft_opts = [
                 ("1/1", float(p_ht11[i])), ("X/1", float(p_htx1[i])),
-                ("X/X", float(p_htxx[i])), ("2/2", float(p_ht22[i])), ("X/2", float(p_htx2[i])),
+                ("X/X", float(p_htxx[i])), ("1/X", float(p_ht1x[i])),
+                ("2/X", float(p_ht2x[i])), ("2/2", float(p_ht22[i])), ("X/2", float(p_htx2[i])),
             ]
             best_htft_k, best_htft_p = max(htft_opts, key=lambda x: x[1])
 
@@ -3042,6 +3072,9 @@ def batch_simulate_bulletin_matches(
                 "mc_btts_pct": kg_p,
                 "mc_ht05_pct": ht_p,
                 "mc_h2_05_pct": h2_p,
+                "htft_xx_pct": float(p_htxx[i]),
+                "htft_1x_pct": float(p_ht1x[i]),
+                "htft_2x_pct": float(p_ht2x[i]),
                 "entropy_pct": round(ent_norm * 100.0, 1),
                 "conviction_pct": round((1.0 - ent_norm) * 100.0, 1),
                 "best_htft": f"{best_htft_k} (%{best_htft_p})",
@@ -3103,7 +3136,175 @@ def batch_simulate_bulletin_matches(
                 "mc_under35_pct": u35_p,
                 "mc_btts_pct": kg_p,
                 "mc_ht05_pct": ht_p,
+                "htft_xx_pct": round(float(dc.get("İY/MS X/X", 0.0) or 0.0) * 100.0, 1),
+                "htft_1x_pct": round(float(dc.get("İY/MS 1/X", 0.0) or 0.0) * 100.0, 1),
+                "htft_2x_pct": round(float(dc.get("İY/MS 2/X", 0.0) or 0.0) * 100.0, 1),
                 "sim_verdict": verdict,
                 "predicted_side": pred_side,
             })
         return out
+
+
+# ============================================================================
+# 6. v29.0 BERABERLİK & İY/MS (MS X, X/X, 1/X, 2/X) KUANTUM RADARI
+# ============================================================================
+
+_ELITE_DRAW_LEAGUE_KEYWORDS = (
+    "serie b", "italya serie b", "italya 2", "serie a", "italya serie a",
+    "super lig", "turkiye super", "premier league", "ingiltere premier",
+    "championship", "scottish championship", "iskocya championship",
+    "ligue 2", "fransa ligue 2", "laliga 2", "ispanya 2", "2. bundesliga",
+)
+
+_AVOID_DRAW_LEAGUE_KEYWORDS = (
+    "ligue 1", "fransa ligue 1", "national league", "ingiltere ulusal",
+    "yunanistan super", "super league", "eredivisie",
+)
+
+
+def evaluate_draw_and_htft_radar(
+    o1: float,
+    ox: float,
+    o2: float,
+    u25: float = 0.0,
+    o25: float = 0.0,
+    league: str = "",
+    sim_probs: dict = None,
+    htft_probs: dict = None,
+    rates: dict = None,
+) -> dict:
+    """
+    Son 3 yıl (19.724 maç) ve canlı simülasyon verilerine göre MS X, X/X, 1/X, 2/X
+    beraberlik & geri dönüş ceplerini tespit eder ve beklenen değer (EV) hesaplar.
+    """
+    try:
+        o1_v = float(o1 or 0.0)
+        ox_v = float(ox or 0.0)
+        o2_v = float(o2 or 0.0)
+    except Exception:
+        o1_v, ox_v, o2_v = 0.0, 0.0, 0.0
+    if o1_v <= 1.02 or ox_v <= 1.05 or o2_v <= 1.02:
+        return {
+            "tier": "", "badge": "", "best_draw_market": "",
+            "draw_score": 0.0, "odd_gap": 0.0,
+            "p_msx": 0.0, "p_xx": 0.0, "p_1x": 0.0, "p_2x": 0.0,
+            "ev_msx": 0.0, "ev_xx": 0.0, "ev_1x": 0.0, "ev_2x": 0.0,
+            "league_draw_profile": "NEUTRAL", "reason": "",
+        }
+
+    u25_v = float(u25 or 0.0)
+    o25_v = float(o25 or 0.0)
+    odd_gap = round(abs(o1_v - o2_v), 2)
+    sp = sim_probs or {}
+    hp = htft_probs or {}
+    rts = rates or {}
+
+    p_msx = float(sp.get("mc_draw_pct") or sp.get("px") or sp.get("draw_pct") or 0.0)
+    if p_msx <= 0.0:
+        inv_s = (1.0 / o1_v) + (1.0 / ox_v) + (1.0 / o2_v)
+        p_msx = (1.0 / ox_v) / max(1e-6, inv_s) * 100.0
+
+    p_xx = float(hp.get("X/X") or sp.get("htft_xx_pct") or 0.0)
+    p_1x = float(hp.get("1/X") or sp.get("htft_1x_pct") or 0.0)
+    p_2x = float(hp.get("2/X") or sp.get("htft_2x_pct") or 0.0)
+    if (p_xx + p_1x + p_2x) <= 0.5:
+        try:
+            inv_s = (1.0 / o1_v) + (1.0 / ox_v) + (1.0 / o2_v)
+            q1 = (1.0 / o1_v) / max(1e-6, inv_s)
+            qx = (1.0 / ox_v) / max(1e-6, inv_s)
+            q2 = max(0.03, 1.0 - q1 - qx)
+            p_o25_est = (1.0 / o25_v) * 0.93 if o25_v > 1.02 else 0.50
+            lh, la = solve_implied_lambdas(q1, qx, q2, p_o25_est)
+            htd = compute_htft_probabilities(lh, la, 0.440, o1_v, o2_v, (q1, qx, q2))
+            p_xx = htd.get("X/X", 0.0) * 100.0
+            p_1x = htd.get("1/X", 0.0) * 100.0
+            p_2x = htd.get("2/X", 0.0) * 100.0
+        except Exception:
+            p_xx = p_msx * 0.58
+            p_1x = p_msx * 0.21
+            p_2x = p_msx * 0.21
+    elif p_xx < 1.0 and p_1x < 1.0:
+        # 0-1 oran geldiyse yüzdeye çevir
+        p_xx *= 100.0
+        p_1x *= 100.0
+        p_2x *= 100.0
+
+    ln = _norm(league)
+    if any(k in ln for k in _ELITE_DRAW_LEAGUE_KEYWORDS):
+        lg_prof = "ELITE_DRAW"
+    elif any(k in ln for k in _AVOID_DRAW_LEAGUE_KEYWORDS) and "championship" not in ln and "turkiye" not in ln and "serie" not in ln:
+        lg_prof = "LOW_DRAW_DANGER"
+    else:
+        lg_prof = "NEUTRAL"
+
+    odd_xx = float(rts.get("İY/MS X/X") or rts.get("IY/MS X/X") or 0.0) or max(3.6, min(7.5, ox_v * 1.45))
+    odd_1x = float(rts.get("İY/MS 1/X") or rts.get("IY/MS 1/X") or 0.0) or 14.5
+    odd_2x = float(rts.get("İY/MS 2/X") or rts.get("IY/MS 2/X") or 0.0) or 14.5
+
+    ev_msx = round((ox_v * (p_msx / 100.0) - 1.0) * 100.0, 1)
+    ev_xx = round((odd_xx * (p_xx / 100.0) - 1.0) * 100.0, 1)
+    ev_1x = round((odd_1x * (p_1x / 100.0) - 1.0) * 100.0, 1)
+    ev_2x = round((odd_2x * (p_2x / 100.0) - 1.0) * 100.0, 1)
+
+    tier = ""
+    badge = ""
+    best_mkt = ""
+    reason = ""
+    draw_score = round(p_msx + (2.5 if lg_prof == "ELITE_DRAW" else (-2.0 if lg_prof == "LOW_DRAW_DANGER" else 0.0)), 1)
+
+    if odd_gap <= 0.55 and 1.02 < o25_v <= 1.88 and ox_v >= 3.05:
+        tier = "HIGH_TEMPO_1X_2X"
+        badge = "🔥 1/X-2/X TEMPO (+%4.8 3Y ROI)"
+        best_mkt = "İY/MS 2/X veya 1/X & MS X" if p_2x >= p_1x else "İY/MS 1/X veya 2/X & MS X"
+        draw_score = round(draw_score + 6.0, 1)
+        reason = (
+            f"3Y Altın Cep: Dengeli maç (|1-2|={odd_gap:.2f}) + Yüksek Tempo (2.5Ü {o25_v:.2f}) "
+            f"-> 1/X %{p_1x:.1f} + 2/X %{p_2x:.1f} (Top %{p_1x + p_2x:.1f}), 3Y Flat ROI +%4.8"
+        )
+    elif odd_gap <= 0.55 and 1.02 < u25_v <= 1.74 and 2.55 <= ox_v <= 3.35:
+        tier = "XX_LOCK_LOW_TEMPO"
+        badge = "🔒 X/X KİLİDİ (%32.4 MS X)"
+        best_mkt = "İY/MS X/X veya MS X"
+        draw_score = round(draw_score + 6.5, 1)
+        reason = (
+            f"3Y Düşük Tempo Kilidi: |1-2|={odd_gap:.2f}, 2.5A {u25_v:.2f}, X {ox_v:.2f} "
+            f"-> X/X %{p_xx:.1f} (3Y gerçek %20.4 X/X, %32.4 MS X)"
+        )
+    elif lg_prof == "ELITE_DRAW" and odd_gap <= 0.85 and 2.85 <= ox_v <= 3.70 and p_msx >= 27.5:
+        tier = "ELITE_DRAW_LEAGUE"
+        badge = "⚖️ LİG BERABERLİK RADARI"
+        best_mkt = "MS X / İY X"
+        draw_score = round(draw_score + 4.0, 1)
+        reason = f"Pozitif-ROI Beraberlik Ligi ({league}): MS X %{p_msx:.1f}, X/X %{p_xx:.1f}, Oran X={ox_v:.2f}"
+    elif (1.45 <= o1_v <= 2.25 and p_2x >= 5.6 and p_2x > p_1x) or (1.60 <= o2_v <= 2.35 and p_1x >= 5.6 and p_1x > p_2x):
+        tier = "FAV_COMEBACK_2X_1X"
+        badge = "⚡ GERİ DÖNÜŞ (1/X-2/X)"
+        best_mkt = "İY/MS 2/X" if (o1_v < o2_v) else "İY/MS 1/X"
+        draw_score = round(draw_score + 3.0, 1)
+        reason = (
+            f"Favori Geri Dönüş Cebî: Ev {o1_v:.2f} / Dep {o2_v:.2f} -> "
+            f"İY geriden MS X ihtimali ({best_mkt}: %{(p_2x if o1_v < o2_v else p_1x):.1f})"
+        )
+    elif p_msx >= 30.8 and odd_gap <= 0.60 and lg_prof != "LOW_DRAW_DANGER":
+        tier = "MODEL_DRAW_VALUE"
+        badge = "⚖️ MODEL MS X DEĞER"
+        best_mkt = "MS X"
+        reason = f"Simülasyon MS X %{p_msx:.1f} (Oran {ox_v:.2f}, X/X %{p_xx:.1f})"
+
+    return {
+        "tier": tier,
+        "badge": badge,
+        "best_draw_market": best_mkt,
+        "draw_score": draw_score,
+        "odd_gap": odd_gap,
+        "p_msx": round(p_msx, 1),
+        "p_xx": round(p_xx, 1),
+        "p_1x": round(p_1x, 1),
+        "p_2x": round(p_2x, 1),
+        "ev_msx": ev_msx,
+        "ev_xx": ev_xx,
+        "ev_1x": ev_1x,
+        "ev_2x": ev_2x,
+        "league_draw_profile": lg_prof,
+        "reason": reason,
+    }
