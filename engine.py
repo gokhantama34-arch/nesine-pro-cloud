@@ -2573,24 +2573,33 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
     tier_info = quant["tier_info"]
     best_q = quant["best_pick"]
     safe_q = quant["safe_pick"]
+    is_unpredictable = bool(quant.get("is_unpredictable"))
+    variance_profile = quant.get("variance_profile") or {}
+    pass_reason = str(quant.get("pass_reason") or "")
 
-    # Zoraki kombine tuzağını kaldıran Tekli Net Pazar ataması
+    # Zoraki kombine tuzağını kaldıran Tekli Net Pazar / Pas Geç ataması
     role = quant["role"]
     pred = best_q["market"]
     est_odds = best_q["odd"]
-    ideal_pred = safe_q["market"]
-    ideal_odds = safe_q["odd"]
-    confidence = quant["confidence"]
+    ideal_pred = "PAS GEÇ (Tahmin Edilemez)" if is_unpredictable else safe_q["market"]
+    ideal_odds = 1.0 if is_unpredictable else safe_q["odd"]
+    confidence = 0 if is_unpredictable else quant["confidence"]
 
     ev_sign = f"+{best_q['ev_pct']}" if best_q["ev_pct"] >= 0 else f"{best_q['ev_pct']}"
-    ml_tag = "31K Neural-GBDT+RPS-Softmax" if quant.get("ml_used") else "Shin+DC+StateSpace"
-    rule_desc = (
-        f"Quant v22.0 ({ml_tag}): Gerçek Olasılık %{best_q['p_true']} | "
-        f"Adil Oran {best_q['fair_odd']:.2f} | Değer {ev_sign}% | Keskinlik %{quant.get('conviction_pct', 50)} | "
-        f"Kelly %{best_q.get('kelly_pct', 0.0):.1f}"
-    )
+    ml_tag = "NegBin+DC+31K-ML" if quant.get("ml_used") else "NegBin+DC+StateSpace"
+    if is_unpredictable:
+        rule_desc = f"⛔ PAS GEÇ (v31.0 Varyans Kalkanı): {pass_reason}"
+        warnings.append(f"⛔ {pass_reason}")
+    else:
+        rule_desc = (
+            f"Quant v31.0 ({ml_tag}): Gerçek Olasılık %{best_q['p_true']} | "
+            f"Adil Oran {best_q['fair_odd']:.2f} | Değer {ev_sign}% | Varyans %{variance_profile.get('variance_index', 50)} | "
+            f"Kelly %{best_q.get('kelly_pct', 0.0):.1f}"
+        )
     ideal_rule = (
-        f"Banko Emniyet Seçimi: Gerçek Olasılık %{safe_q['p_true']} (@{safe_q['odd']:.2f}) — Tekli Net Pazar"
+        "Yüksek sürpriz varyansı nedeniyle kupon dışı (Pas Geç)."
+        if is_unpredictable
+        else f"Banko Emniyet Seçimi: Gerçek Olasılık %{safe_q['p_true']} (@{safe_q['odd']:.2f}) — Tekli Net Pazar"
     )
 
     if not tier_info["coupon_eligible"]:
@@ -2626,10 +2635,11 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
 
     r_code_lookup = f"KURAL-{rule_id:02d}"
     r_perf = rules_perf.get(r_code_lookup) or {}
-    if not is_veto and r_perf and r_perf.get("sample_size", 0) >= 5:
+    if not is_veto and not is_unpredictable and r_perf and r_perf.get("sample_size", 0) >= 5:
         c_mod = int(r_perf.get("confidence_mod") or 0)
         if c_mod != 0 and tier_info["coupon_eligible"]:
-            confidence = max(58, min(96, confidence + max(-5, min(4, c_mod))))
+            cap_c = 79 if pred in ("MS 1", "MS 2") else 86
+            confidence = max(35, min(cap_c, confidence + max(-4, min(2, c_mod))))
 
     intel["calc_home_xg"] = quant["lambda_home"]
     intel["calc_away_xg"] = quant["lambda_away"]
@@ -2838,7 +2848,11 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "role": "VETO" if is_veto else role,
         "is_veto": is_veto,
         "veto_reason": veto_reason,
-        "coupon_qualified": False if is_veto else quant["coupon_qualified"],
+        "coupon_qualified": False if (is_veto or is_unpredictable) else quant["coupon_qualified"],
+        "is_unpredictable": is_unpredictable,
+        "pass_reason": pass_reason,
+        "variance_profile": variance_profile,
+        "exact_score_info_only": True,
         "error_blocked": bool(best_q.get("error_blocked")),
         "error_memory_alerts": quant.get("error_memory_alerts") or [],
         "editor_consensus": quant.get("editor_consensus") or (m.get("editor_consensus") or {}),
@@ -3029,12 +3043,14 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                     pass
         ex_fin.shutdown(wait=False, cancel_futures=True)
 
-    # 1) Sıkı Kalite Kalkanı: Elit Lig + Güven + Hata-Hafızası + Playbook 04 Çift-Ufuk/Anomali Kilitsiz Maçlar
+    # 1) Sıkı Kalite Kalkanı: Elit Lig + Dürüst Güven + Pas Geç / Yüksek Varyans Karantinası
     qualified = [
         m for m in all_matches
         if m.get("is_elite")
         and m["analysis"].get("coupon_qualified")
         and not m["analysis"].get("is_veto")
+        and not m["analysis"].get("is_unpredictable")
+        and not str(m["analysis"].get("prediction") or "").startswith("PAS GEÇ")
         and not m["analysis"].get("error_blocked")
         and (m["analysis"].get("playbook04") or {}).get("ev_flag") != "HIGH_RISK_ANOMALY"
         and (m["analysis"].get("playbook04") or {}).get("horizon_consensus") != "PASS_CONFLICT"
@@ -3045,6 +3061,8 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             if m.get("is_elite")
             and m["analysis"].get("coupon_qualified")
             and not m["analysis"].get("is_veto")
+            and not m["analysis"].get("is_unpredictable")
+            and not str(m["analysis"].get("prediction") or "").startswith("PAS GEÇ")
             and not m["analysis"].get("error_blocked")
         ]
     if len(qualified) < 2:
@@ -3052,7 +3070,10 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             m for m in all_matches
             if m.get("is_elite")
             and not m["analysis"].get("is_veto")
-            and m["analysis"].get("confidence", 0) >= 76
+            and not m["analysis"].get("is_unpredictable")
+            and not str(m["analysis"].get("prediction") or "").startswith("PAS GEÇ")
+            and m["analysis"].get("confidence", 0) >= 64
+            and float(m["analysis"].get("p_true") or 0.0) >= 62.0
         ]
 
     rejected_count = max(0, len(all_matches) - len(qualified))
@@ -4120,6 +4141,8 @@ def evaluate_score_vs_prediction(prediction_str, actual_score, ht_score=None):
 
     tot_goals = h_goals + a_goals
     p = prediction_str.upper().strip()
+    if "PAS GEÇ" in p or "PAS GEC" in p or "TAHMİN EDİLEMEZ" in p or "TAHMIN EDILEMEZ" in p or "NO_SIGNAL" in p:
+        return "VOID", "Yüksek sürpriz varyansı nedeniyle Pas Geçildi (Tahmin Edilemez)."
 
     checks = []
     reasons_failed = []
@@ -4731,8 +4754,8 @@ def simulate_match_engine(payload):
     league = str(payload.get("league") or "Süper Lig").strip()
     brid = payload.get("brid") or find_brid_for_teams(home, away)
     force_ref = bool(payload.get("force_refresh", False))
-    req_iters = int(payload.get("iterations") or 100000)
-    mc_runs = max(1000, min(200000, req_iters))
+    req_iters = int(payload.get("iterations") or 200000)
+    mc_runs = max(1000, min(250000, req_iters))
 
     # Canlı Nesine oranları gönderilmediyse bülten önbelleğinden otomatik eşleştir (gerçek oran karşılaştırması için!)
     sim_rates = dict(payload.get("rates") or {})
@@ -4886,12 +4909,14 @@ def simulate_match_engine(payload):
     )
     rng = random.Random(seed_val)
 
-    rho_val = float(qs_sim.get("league_rho") if qs_sim.get("league_rho") is not None else (-0.105 if (sim_home_lambda + sim_away_lambda) <= 2.35 else -0.080))
-    ht_sh_val = float(qs_sim.get("league_ht_share") or 0.440)
-    disp_val = float(qs_sim.get("league_dispersion") or 16.0)
+    rho_val = float(qs_sim.get("league_rho") if qs_sim.get("league_rho") is not None else (-0.130 if (sim_home_lambda + sim_away_lambda) <= 2.35 else -0.110))
+    ht_sh_val = max(0.42, min(0.45, float(qs_sim.get("league_ht_share") or 0.438)))
+    disp_val = max(6.0, min(20.0, float(qs_sim.get("league_dispersion") or 12.0)))
     active_temp = max(0.92, min(1.20, float(cal.get("temperature") or 1.0)))
     uh_sim = float(((learned_sim.get("home_state_space") or {}).get("uncertainty")) or 0.25)
     ua_sim = float(((learned_sim.get("away_state_space") or {}).get("uncertainty")) or 0.25)
+    ref_pen_r = float((referee_info or {}).get("penalty_rate") or 0.13)
+    ref_card_m = float((referee_info or {}).get("card_median") or 4.2)
     sim_mc = run_vectorized_football_simulation(
         lam_h=sim_home_lambda,
         lam_a=sim_away_lambda,
@@ -4911,6 +4936,8 @@ def simulate_match_engine(payload):
         ev_flag=str((analysis.get("playbook04") or {}).get("ev_flag") or ""),
         uncertainty_h=uh_sim,
         uncertainty_a=ua_sim,
+        referee_penalty_rate=ref_pen_r,
+        referee_card_median=ref_card_m,
     )
 
     top_5_scores = sim_mc["top_5_scores"]
@@ -5186,6 +5213,7 @@ def simulate_match_engine(payload):
     mc_ht_goal_pct = sim_mc["ht_goal_pct"]
 
     pb04_sim = analysis.get("playbook04") or {}
+    vp_sim = sim_mc.get("variance_profile") or {}
     cal_v_mkt, cal_v_pct = choose_calibrated_sim_verdict(
         mc_home_pct, mc_draw_pct, mc_away_pct,
         sim_mc.get("over15_pct", 74.0), mc_over25_pct, mc_under35_pct, mc_btts_pct,
@@ -5193,17 +5221,23 @@ def simulate_match_engine(payload):
         blocked_markets=blocked_sim, is_cup=is_cup_sim,
         horizon_status=str(pb04_sim.get("horizon_consensus") or ""),
         ev_flag=str(pb04_sim.get("ev_flag") or ""),
+        entropy_pct=float(sim_mc.get("entropy_pct") or 75.0),
+        variance_index=float(vp_sim.get("variance_index") or 55.0),
+        u25_p=float(sim_mc.get("under25_pct") or max(0.5, 100.0 - mc_over25_pct)),
     )
     best_val_sim = (sim_mc.get("market_highlights") or {}).get("best_value")
-    if (
+    if str(cal_v_mkt).startswith("PAS GEÇ"):
+        sim_verdict = f"⛔ {cal_v_mkt} (Varyans %{vp_sim.get('variance_index', 75):.0f})"
+    elif (
         best_val_sim
-        and best_val_sim.get("prob_pct", 0) >= 56.0
-        and best_val_sim.get("ev_pct", 0) > 0.0
+        and best_val_sim.get("prob_pct", 0) >= 62.0
+        and best_val_sim.get("ev_pct", 0) >= 2.0
         and best_val_sim.get("market") not in set(blocked_sim)
+        and not (best_val_sim.get("market") in ("MS 1", "MS 2") and float(vp_sim.get("variance_index") or 55.0) >= 66.0)
     ):
-        sim_verdict = f"{best_val_sim['market']} (%{best_val_sim['prob_pct']} • Oran @{best_val_sim['odd']:.2f})"
+        sim_verdict = f"{best_val_sim['market']} (%{best_val_sim['prob_pct']} • Oran @{best_val_sim['odd']:.2f} • EV +{best_val_sim['ev_pct']}%)"
     else:
-        sim_verdict = f"{cal_v_mkt} (%{cal_v_pct} • {'Kupa Kalkanı' if is_cup_sim else 'Hata-Hafızalı Karar'})"
+        sim_verdict = f"{cal_v_mkt} (%{cal_v_pct} • {'Kupa Kalkanı' if is_cup_sim else 'NegBin+DC Kalibre Karar'})"
 
     try:
         knn_sim = query_similar_matches_knn(
@@ -5278,7 +5312,11 @@ def simulate_match_engine(payload):
         "home_missing": h_missing_real,
         "away_missing": a_missing_real,
         "featured_score": f"{cur_h}-{cur_a}",
+        "featured_score_pct": sim_mc.get("featured_score_pct", 0.0),
+        "exact_score_info_only": True,
         "sim_verdict": sim_verdict,
+        "is_unpredictable": bool(str(cal_v_mkt).startswith("PAS GEÇ") or vp_sim.get("is_unpredictable")),
+        "variance_profile": vp_sim,
         "sim_home_xg": sim_home_lambda,
         "sim_away_xg": sim_away_lambda,
         "ovr_diff": ovr_diff,
