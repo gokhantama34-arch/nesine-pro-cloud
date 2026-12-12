@@ -61,6 +61,7 @@ from quant_engine import (
     devig_two_way,
     solve_implied_lambdas,
     evaluate_draw_and_htft_radar,
+    compute_draw_quantum_score,
 )
 try:
     from telegram_intel import (
@@ -3572,6 +3573,313 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         "coupons": coupons_out,
         "formatted_text": md_text,
         "obsidian_path": obs_path
+    }
+
+
+def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=False, top_n=10):
+    """
+    v30.0 Olasılık Sıralı 10 Maçlık Beraberlik (MS X) Kuponu Üreticisi:
+    - 3Y (19.725 maç) Walk-Forward doğrulamalı `compute_draw_quantum_score` ile canlı bültendeki
+      tüm maçları puanlar ve en yüksek tutma ihtimalli 10 maçı (#1 -> #10) sıralar.
+    - Her maç için 2.5 Alt / 2.5 Üst beraberlik kırılımı (0-0/1-1 vs 2-2), İY/MS (X/X, 1/X, 2/X),
+      yorumcu/editör/Telegram gerekçesi ve 3/4/5 maçlık alt-kupon özetlerini döndürür.
+    """
+    scope = str(date_scope or "ALL").upper().strip()
+    if scope not in ("TODAY", "24H", "ALL"):
+        scope = "ALL"
+    now_dt = datetime.datetime.now()
+    top_k = max(3, min(15, int(top_n or 10)))
+
+    bulten = fetch_nesine_bulletin(include_veto=True, elite_only=False)
+    all_raw = bulten.get("matches") or []
+    scoped = [m for m in all_raw if _match_in_date_scope(m, scope, now_dt)]
+    if len(scoped) < top_k and scope != "ALL":
+        scoped = list(all_raw)
+        scope = "ALL"
+
+    sim_map = _BULLETIN_CACHE.get("sim_map") or {}
+    candidates = []
+    for m in scoped:
+        if elite_only and not m.get("is_elite"):
+            continue
+        an = m.get("analysis") or {}
+        odds = an.get("odds_summary") or {}
+        r_m = m.get("rates") or {}
+        o1 = float(odds.get("o1") or m.get("odd_1") or r_m.get("1") or 0.0)
+        ox = float(odds.get("ox") or m.get("odd_x") or r_m.get("X") or 0.0)
+        o2 = float(odds.get("o2") or m.get("odd_2") or r_m.get("2") or 0.0)
+        raw_u25 = odds.get("u25") or m.get("odd_u25") or r_m.get("Alt")
+        raw_o25 = odds.get("o25") or m.get("odd_o25") or r_m.get("Üst")
+        if not raw_u25 or not raw_o25:
+            continue
+        u25 = float(raw_u25)
+        o25 = float(raw_o25)
+        if o1 <= 1.02 or ox <= 1.05 or o2 <= 1.02 or u25 <= 1.22 or o25 <= 1.10:
+            continue
+        if min(o1, o2) < 1.55 and u25 > 1.65:
+            continue
+
+        lg = str(m.get("league") or "")
+        home = str(m.get("home") or "")
+        away = str(m.get("away") or "")
+        is_c = is_cup_competition(lg)
+        intel = an.get("intelligence") or {}
+        qs = intel.get("quant_summary") or {}
+        bsim = m.get("bulk_sim") or sim_map.get(str(m.get("code") or "")) or {}
+        learned = get_learned_insights_for_match(lg, home, away)
+
+        dq = compute_draw_quantum_score(
+            o1=o1, ox=ox, o2=o2, u25=u25, o25=o25,
+            league=lg,
+            is_elite=bool(m.get("is_elite")),
+            sim_probs=bsim or (qs.get("calibrated_1x2") or {}),
+            htft_probs=qs.get("htft_probs") or {},
+            rates=r_m,
+            league_profile=learned.get("league_profile"),
+            home_profile=learned.get("home_profile"),
+            away_profile=learned.get("away_profile"),
+            form_home_str=str(intel.get("home_form") or ""),
+            form_away_str=str(intel.get("away_form") or ""),
+            web_intel=(bsim.get("web_intel") or an.get("web_intel")),
+            tg_intel=(bsim.get("telegram_intel") or an.get("telegram_intel")),
+            editor_consensus=(an.get("editor_consensus") or m.get("editor_consensus")),
+            weather=an.get("weather"),
+            motivation=an.get("motivation"),
+            is_cup=is_c,
+        )
+        if (abs(o1 - o2) > 1.60 and u25 > 1.92) or dq["ev_msx_pct"] < -9.0:
+            continue
+
+        candidates.append((dq["rank_score"], dq["p_draw_v30"], dq["ev_msx_pct"], m, dq))
+
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+
+    picked = []
+    lg_counts = {}
+    seen_codes = set()
+    for _, _, _, m, dq in candidates:
+        if len(picked) >= top_k:
+            break
+        code = str(m.get("code") or f"{m.get('home')}-{m.get('away')}")
+        if code in seen_codes:
+            continue
+        lg_k = str(m.get("league") or "").lower()
+        lim_lg = 3 if m.get("is_elite") else 2
+        if lg_counts.get(lg_k, 0) >= lim_lg and len(candidates) > top_k * 2:
+            continue
+        seen_codes.add(code)
+        lg_counts[lg_k] = lg_counts.get(lg_k, 0) + 1
+        picked.append((m, dq))
+
+    matches_out = []
+    for idx, (m, dq) in enumerate(picked, 1):
+        an = m.get("analysis") or {}
+        odds = an.get("odds_summary") or {}
+        r_m = m.get("rates") or {}
+        intel = an.get("intelligence") or {}
+        o1 = round(float(odds.get("o1") or m.get("odd_1") or r_m.get("1") or 2.40), 2)
+        ox = round(float(odds.get("ox") or m.get("odd_x") or r_m.get("X") or 3.15), 2)
+        o2 = round(float(odds.get("o2") or m.get("odd_2") or r_m.get("2") or 2.80), 2)
+        u25 = round(float(odds.get("u25") or m.get("odd_u25") or r_m.get("Alt") or 1.80), 2)
+        o25 = round(float(odds.get("o25") or m.get("odd_o25") or r_m.get("Üst") or 1.95), 2)
+        odd_x_u25 = round(float(r_m.get("MS X & 2.5 Alt") or max(3.30, ox * 1.18)), 2)
+        odd_x_o25 = round(float(r_m.get("MS X & 2.5 Üst") or max(8.50, ox * 3.10)), 2)
+
+        matches_out.append({
+            "rank": idx,
+            "code": str(m.get("code") or ""),
+            "brid": str(m.get("brid") or ""),
+            "match_date": str(m.get("match_date") or datetime.date.today().isoformat())[:10],
+            "time": str(m.get("time") or m.get("hour") or "Bugün"),
+            "league": str(m.get("league") or ""),
+            "is_elite": bool(m.get("is_elite")),
+            "home": str(m.get("home") or ""),
+            "away": str(m.get("away") or ""),
+            "prediction": "MS X",
+            "odds": ox,
+            "odd_1": o1,
+            "odd_x": ox,
+            "odd_2": o2,
+            "odd_u25": u25,
+            "odd_o25": o25,
+            "odd_x_u25": odd_x_u25,
+            "odd_x_o25": odd_x_o25,
+            "p_draw_v30": dq["p_draw_v30"],
+            "sim_draw_pct": dq["sim_draw_pct"],
+            "ev_msx_pct": dq["ev_msx_pct"],
+            "rank_score": dq["rank_score"],
+            "p_u25_pct": dq["p_u25_pct"],
+            "p_o25_pct": dq["p_o25_pct"],
+            "p_x_u25_pct": dq["p_x_u25_pct"],
+            "p_x_o25_pct": dq["p_x_o25_pct"],
+            "p_xx": dq["p_xx"],
+            "p_1x": dq["p_1x"],
+            "p_2x": dq["p_2x"],
+            "expected_scores": dq["expected_scores"],
+            "recommended_draw_market": dq["recommended_draw_market"],
+            "draw_profile_badge": dq["draw_profile_badge"],
+            "reasons": dq["reasons"],
+            "risk_note": dq["risk_note"],
+            "pundit_confluence": dq["pundit_confluence"],
+            "home_form": str(intel.get("home_form") or "-"),
+            "away_form": str(intel.get("away_form") or "-"),
+        })
+
+    def _subset_summary(sub):
+        if not sub:
+            return {"count": 0, "total_odds": 0.0, "avg_prob_pct": 0.0, "joint_prob_pct": 0.0}
+        tot_od = 1.0
+        joint_p = 1.0
+        for x in sub:
+            tot_od *= float(x["odd_x"])
+            joint_p *= (float(x["p_draw_v30"]) / 100.0)
+        return {
+            "count": len(sub),
+            "total_odds": round(tot_od, 2),
+            "avg_prob_pct": round(sum(x["p_draw_v30"] for x in sub) / len(sub), 1),
+            "joint_prob_pct": round(joint_p * 100.0, 2),
+        }
+
+    presets = {
+        "top_3": _subset_summary(matches_out[:3]),
+        "top_4": _subset_summary(matches_out[:4]),
+        "top_5": _subset_summary(matches_out[:5]),
+        "all_10": _subset_summary(matches_out),
+    }
+
+    lines = [
+        f"⚖️ *NESİNE PRO v30.0 — TOP-{len(matches_out)} OLASILIK SIRALI BERABERLİK (MS X) KUPONU*",
+        "📊 3Y Walk-Forward Top-3: %34.80 İsabet (+%6.90 ROI) • Beraberliklerin %73'ü 2.5 Alt",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for it in matches_out:
+        el_tag = "⭐" if it["is_elite"] else "•"
+        lines.append(
+            f"#{it['rank']} {el_tag} *{it['home']} - {it['away']}* ({it['league']} | {it['time']})\n"
+            f"   👉 `MS X @{it['odd_x']:.2f}` | İhtimal: *%{it['p_draw_v30']}* (EV {it['ev_msx_pct']:+.1f}%) | Skor: {it['expected_scores']}\n"
+            f"   📐 X&2.5Alt: %{it['p_x_u25_pct']} | X&2.5Üst: %{it['p_x_o25_pct']} | X/X:%{it['p_xx']} 1/X:%{it['p_1x']} 2/X:%{it['p_2x']}\n"
+            f"   🧠 {it['reasons'][0] if it['reasons'] else ''}"
+        )
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    lines.append(
+        f"🥇 Top-3 (#1-#3): *{presets['top_3']['total_odds']} Oran* (Ort %{presets['top_3']['avg_prob_pct']})\n"
+        f"🥈 Top-4 (#1-#4): *{presets['top_4']['total_odds']} Oran* (Ort %{presets['top_4']['avg_prob_pct']})\n"
+        f"🥉 Top-5 (#1-#5): *{presets['top_5']['total_odds']} Oran* (Ort %{presets['top_5']['avg_prob_pct']})\n"
+        f"🔟 10'lu Tam Oran: *{presets['all_10']['total_odds']}*\n"
+        "⚠️ _Sonuçlar istatistiksel simülasyondur, garanti değildir._"
+    )
+    fmt_txt = "\n".join(lines)
+
+    saved_id = None
+    if save_to_db and matches_out:
+        sv = save_custom_draw_coupon(
+            matches_out,
+            title=f"⚖️ TOP-{len(matches_out)} OLASILIK SIRALI BERABERLİK KUPONU",
+            system_type=f"Sistem 3, 4, 5 veya 10'lu Havuz ({len(matches_out)} Maç)",
+        )
+        saved_id = sv.get("coupon_id")
+
+    return {
+        "ok": True,
+        "version": REEF_VERSION,
+        "date_scope": scope,
+        "elite_only": bool(elite_only),
+        "scanned_count": len(scoped),
+        "qualified_candidates": len(candidates),
+        "matches": matches_out,
+        "presets": presets,
+        "saved_coupon_id": saved_id,
+        "formatted_text": fmt_txt,
+    }
+
+
+def save_custom_draw_coupon(matches_list: list, title: str = "", system_type: str = "") -> dict:
+    """
+    Kullanıcının Top-10 Beraberlik listesinden seçtiği 3, 4, 5 veya 10 maçlık özel kuponu
+    SQLite (`saved_coupons` + `predictions`) tablosuna canlı takibe kaydeder.
+    """
+    if not matches_list or not isinstance(matches_list, list):
+        return {"ok": False, "error": "En az 1 maç seçmelisiniz."}
+    clean_items = []
+    tot_odds = 1.0
+    for idx, raw in enumerate(matches_list[:15], 1):
+        home = str(raw.get("home") or "").strip()
+        away = str(raw.get("away") or "").strip()
+        if not home or not away:
+            continue
+        pred = str(raw.get("prediction") or "MS X").strip()
+        od = round(max(1.05, float(raw.get("odds") or raw.get("odd_x") or 3.10)), 2)
+        tot_odds *= od
+        clean_items.append({
+            "code": str(raw.get("code") or f"X{idx}"),
+            "brid": str(raw.get("brid") or ""),
+            "match_date": str(raw.get("match_date") or datetime.date.today().isoformat())[:10],
+            "home": home,
+            "away": away,
+            "league": str(raw.get("league") or "Pro Lig"),
+            "time": str(raw.get("time") or "Bugün"),
+            "prediction": pred,
+            "odds": od,
+            "p_true": float(raw.get("p_draw_v30") or raw.get("p_true") or 31.0),
+            "ev_pct": float(raw.get("ev_msx_pct") or raw.get("ev_pct") or 0.0),
+            "rule_code": "KURAL-X30",
+            "rule_desc": str((raw.get("reasons") or ["v30 Beraberlik Kuantum Seçimi"])[0]),
+            "confidence": int(round(min(95, max(60, float(raw.get("p_draw_v30") or 30.0) * 2.4)))),
+            "leg_status": "PENDING",
+            "actual_score": "",
+            "home_form": str(raw.get("home_form") or "-"),
+            "away_form": str(raw.get("away_form") or "-"),
+        })
+    if not clean_items:
+        return {"ok": False, "error": "Geçerli maç bulunamadı."}
+
+    n = len(clean_items)
+    tot_odds = round(tot_odds, 2)
+    final_title = title.strip() if title else f"⚖️ ÖZEL {n}'Lİ BERABERLİK (MS X) KUPONU"
+    final_sys = system_type.strip() if system_type else (
+        f"Kombine ({n} Maç • ~{tot_odds:.2f} Oran)" if n <= 5 else f"Sistem 3, 4, 5 ({n} Maçlık Havuz)"
+    )
+
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("""INSERT INTO saved_coupons
+        (title, coupon_no, system_type, total_odds, matches_json, status, hit_count, total_matches, resolved_count, won_odds, updated_at)
+        VALUES (?, 10, ?, ?, ?, 'PENDING', 0, ?, 0, 0.0, CURRENT_TIMESTAMP)""",
+        (final_title, final_sys, tot_odds, json.dumps(clean_items, ensure_ascii=False), n))
+    coupon_id = c.lastrowid
+    now_lock_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+    ts_tag = int(time.time())
+    for idx, it in enumerate(clean_items, 1):
+        mid = f"{it['match_date']}_{it['code']}_X{coupon_id}_{idx}_{ts_tag % 1000}"
+        c.execute("""INSERT OR IGNORE INTO predictions
+            (match_id, brid, league, home_team, away_team, match_date, prediction, odds,
+             rule_id, rule_desc, market_count, coupon_type, confidence, status,
+             ev_pct, is_prematch_locked, locked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 104, ?, 95, ?, ?, 'PENDING', ?, 1, ?)""",
+            (mid, it["brid"], it["league"], it["home"], it["away"], it["match_date"],
+             it["prediction"], it["odds"], it["rule_desc"], f"KUPON-X{n}", it["confidence"],
+             it["ev_pct"], now_lock_utc))
+    recalc_stats(conn)
+    conn.commit()
+    conn.close()
+
+    lines = [
+        f"⚖️ *{final_title}*",
+        f"📌 {final_sys} | Toplam Oran: *{tot_odds:.2f}*",
+        "──────────────────────────────",
+    ]
+    for i, it in enumerate(clean_items, 1):
+        lines.append(f"{i}. *{it['home']} - {it['away']}* ({it['league']}) -> `{it['prediction']} @{it['odds']:.2f}` (%{it['p_true']:.1f})")
+    lines.append("⚠️ _Sonuçlar istatistiksel simülasyondur, garanti değildir._")
+
+    return {
+        "ok": True,
+        "coupon_id": coupon_id,
+        "title": final_title,
+        "system_type": final_sys,
+        "total_odds": tot_odds,
+        "match_count": n,
+        "formatted_text": "\n".join(lines),
     }
 
 
