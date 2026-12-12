@@ -591,19 +591,20 @@ def choose_calibrated_sim_verdict(
         )
         variance_index = vp["variance_index"]
 
-    # Sert Pas Geç Kapısı: Kupa/çelişki/kaos varyansı >= %74 ise ve %78+ emniyetli gol/ÇŞ yoksa PAS GEÇ!
+    # Sert Pas Geç Kapısı: Yüksek entropi / varyans / kupa / çelişki varsa zorla tahmin üretme!
     chaos_block = (
         float(variance_index) >= 74.0
+        or (float(entropy_pct or 0.0) >= 93.0 and max(cs1x, csx2, o15, u35) < 74.0)
         or (is_cup and float(variance_index) >= 68.0)
         or horizon_status == "PASS_CONFLICT"
         or ev_flag == "HIGH_RISK_ANOMALY"
     )
     if chaos_block:
         ultra_safe = [
-            ("ÇŞ 1X", cs1x, cs1x >= 78.0 and hp >= ap + 8.0),
-            ("ÇŞ X2", csx2, csx2 >= 78.0 and ap >= hp + 8.0),
-            ("1.5 Üst", o15, o15 >= 80.0 and lam_tot >= 2.65),
-            ("3.5 Alt", u35, u35 >= 80.0 and lam_tot <= 2.35),
+            ("ÇŞ 1X", cs1x, cs1x >= 76.0 and hp >= ap + 8.0),
+            ("ÇŞ X2", csx2, csx2 >= 76.0 and ap >= hp + 8.0),
+            ("1.5 Üst", o15, o15 >= 78.0 and lam_tot >= 2.60),
+            ("3.5 Alt", u35, u35 >= 78.0 and lam_tot <= 2.35),
         ]
         passing_ultra = [x for x in ultra_safe if x[2] and x[0] not in blk]
         if passing_ultra and not is_cup and ev_flag != "HIGH_RISK_ANOMALY":
@@ -611,28 +612,29 @@ def choose_calibrated_sim_verdict(
             return best_u[0], round(best_u[1], 1)
         return "PAS GEÇ (Tahmin Edilemez)", 0.0
 
-    # 1) Önce yüksek isabetli yapısal pazarlar (ÇŞ 1X/X2, 1.5 Üst, 3.5 Alt, 2.5 Alt/Üst, KG Var)
-    #    ve yalnızca düşük varyanslı net üstünlükte MS 1 / MS 2, paritede kalibre MS X
+    # 1) v32.0: Yalnızca olasılığı >= %62 olan ana pazarlar (ÇŞ 1X/X2, 1.5 Üst, 2.5 Alt/Üst, 3.5 Alt, KG Var;
+    #    düşük varyansta net MS 1/2). Kesin skor asla ana tahmin yapılmaz; eşik altı -> PAS GEÇ!
     strict_ms = 3.0 if float(variance_index) >= 62.0 else 0.0
     ordered_checks = [
-        ("ÇŞ 1X", cs1x, cs1x >= 74.0 and hp >= ap + 4.0 and hp < 66.0),
-        ("ÇŞ X2", csx2, csx2 >= 74.0 and ap >= hp + 4.0 and ap < 68.0),
+        ("ÇŞ 1X", cs1x, cs1x >= 72.0 and hp >= ap + 4.0 and hp < 66.0),
+        ("ÇŞ X2", csx2, csx2 >= 72.0 and ap >= hp + 4.0 and ap < 68.0),
+        ("1.5 Üst", o15, o15 >= 75.0 and lam_tot >= 2.48),
+        ("3.5 Alt", u35, u35 >= 75.0 and lam_tot <= 2.45),
         ("MS 1", hp, hp >= (66.0 + strict_ms) and float(variance_index) < 66.0),
         ("MS 2", ap, ap >= (68.0 + strict_ms) and float(variance_index) < 65.0),
-        ("1.5 Üst", o15, o15 >= 77.0 and lam_tot >= 2.50),
-        ("3.5 Alt", u35, u35 >= 77.0 and lam_tot <= 2.45),
-        ("2.5 Üst", o25, o25 >= 64.0 and lam_tot >= 2.95),
-        ("2.5 Alt", u25, u25 >= 64.0 and lam_tot <= 2.25),
-        ("KG Var", kg, kg >= 63.0 and float(lam_h) >= 1.15 and float(lam_a) >= 1.05),
-        ("MS X", dp, dp >= 30.2 and abs(hp - ap) <= 10.5 and lam_tot <= 2.60 and float(variance_index) < 73.0),
-        ("ÇŞ 1X", cs1x, cs1x >= 71.0 and hp >= ap),
-        ("ÇŞ X2", csx2, csx2 >= 71.0 and ap > hp),
+        ("2.5 Üst", o25, o25 >= 62.0 and lam_tot >= 2.90),
+        ("2.5 Alt", u25, u25 >= 62.0 and lam_tot <= 2.28),
+        ("KG Var", kg, kg >= 62.0 and float(lam_h) >= 1.12 and float(lam_a) >= 1.02),
+        ("ÇŞ 1X", cs1x, cs1x >= 68.0 and hp >= ap),
+        ("ÇŞ X2", csx2, csx2 >= 68.0 and ap > hp),
+        ("1.5 Üst", o15, o15 >= 68.0 and lam_tot >= 2.30),
+        ("3.5 Alt", u35, u35 >= 68.0 and lam_tot <= 2.60),
     ]
     for mkt, pct, cond in ordered_checks:
-        if cond and mkt not in blk:
+        if cond and float(pct) >= 62.0 and mkt not in blk:
             return mkt, round(pct, 1)
 
-    # Hiçbir pazar istatistiksel güven eşiğini geçemedi -> Zorla tahmin üretme, PAS GEÇ!
+    # Hiçbir ana pazar %62+ istatistiksel güven eşiğini geçemedi -> PAS GEÇ!
     return "PAS GEÇ (Tahmin Edilemez)", 0.0
 
 
@@ -1203,6 +1205,130 @@ def solve_implied_lambdas(
     return round(lh, 3), round(la, 3)
 
 
+def _fast_mc_calibration_probs(
+    lh: float,
+    la: float,
+    rho: float = -0.115,
+    ht_share: float = 0.438,
+    kappa: float = 15.0,
+    is_cup: bool = False,
+    iterations: int = 5000,
+    seed: int = None,
+) -> dict:
+    """
+    v32.0 Hızlı Tek-Gamma Monte Carlo Kalibrasyon Çekirdeği (%65 Dixon-Coles / %35 MC hibriti için):
+    - Tek bir kalibreli Gamma(kappa) dağılımı (çift Gamma üst üste binmesi yok).
+    - upset_shock = 0.84 / 1.12; 2. yarı gerideki baskısı yalnızca son blokta (b_idx == 5) ve 0.075 katsayısıyla.
+    """
+    try:
+        import numpy as np
+        n = max(2000, min(50000, int(iterations or 5000)))
+        if seed is None:
+            seed = int(abs(round(lh * 1000) * 131 + round(la * 1000) * 17 + round(rho * 1000))) % (2**31 - 1)
+        rng = np.random.default_rng(seed)
+        k_eff = max(8.0, min(26.0, float(kappa or 15.0) * (0.82 if is_cup else 1.0)))
+        ht_s = max(0.42, min(0.45, float(ht_share or 0.438)))
+        bw_list = _build_6block_weights(ht_s)
+
+        tempo_h = rng.gamma(shape=k_eff, scale=1.0 / k_eff, size=n).astype(np.float32)
+        tempo_a = rng.gamma(shape=k_eff, scale=1.0 / k_eff, size=n).astype(np.float32)
+        lam_gap = abs(float(lh) - float(la))
+        if lam_gap >= 0.65:
+            shock_p = min(0.080, 0.045 + 0.020 * lam_gap)
+            sh_m = rng.random(n) < shock_p
+            if lh > la:
+                tempo_h = np.where(sh_m, tempo_h * np.float32(0.84), tempo_h)
+                tempo_a = np.where(sh_m, tempo_a * np.float32(1.12), tempo_a)
+            else:
+                tempo_a = np.where(sh_m, tempo_a * np.float32(0.84), tempo_a)
+                tempo_h = np.where(sh_m, tempo_h * np.float32(1.12), tempo_h)
+        tempo_h /= max(0.5, float(tempo_h.mean()))
+        tempo_a /= max(0.5, float(tempo_a.mean()))
+
+        cur_h = np.zeros(n, dtype=np.int16)
+        cur_a = np.zeros(n, dtype=np.int16)
+        ht_h = np.zeros(n, dtype=np.int16)
+        ht_a = np.zeros(n, dtype=np.int16)
+        red_h = np.zeros(n, dtype=np.bool_)
+        red_a = np.zeros(n, dtype=np.bool_)
+
+        for b_idx in range(6):
+            bw = np.float32(bw_list[b_idx])
+            urg = np.float32(_BLOCK_URGENCY[b_idx])
+            rhaz = _BLOCK_RED_HAZARD[b_idx]
+            red_h |= (~red_h) & (rng.random(n) < rhaz)
+            red_a |= (~red_a) & (rng.random(n) < rhaz)
+
+            diff = cur_h - cur_a
+            mh = np.ones(n, dtype=np.float32)
+            ma = np.ones(n, dtype=np.float32)
+            if b_idx == 5:
+                h_tr1 = (diff == -1)
+                a_tr1 = (diff == 1)
+                mh = np.where(h_tr1, mh * (np.float32(1.0) + np.float32(0.075) * urg), mh)
+                ma = np.where(h_tr1, ma * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), ma)
+                ma = np.where(a_tr1, ma * (np.float32(1.0) + np.float32(0.075) * urg), ma)
+                mh = np.where(a_tr1, mh * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), mh)
+            mh = np.where(red_h, mh * np.float32(0.66), mh)
+            ma = np.where(red_h, ma * np.float32(1.26), ma)
+            ma = np.where(red_a, ma * np.float32(0.66), ma)
+            mh = np.where(red_a, mh * np.float32(1.26), mh)
+
+            mh /= np.float32(0.20 + 0.80 * max(0.6, float(mh.mean())))
+            ma /= np.float32(0.20 + 0.80 * max(0.6, float(ma.mean())))
+            cur_h += rng.poisson(np.clip(np.float32(lh) * bw * tempo_h * mh, 0.003, 3.5)).astype(np.int16)
+            cur_a += rng.poisson(np.clip(np.float32(la) * bw * tempo_a * ma, 0.003, 3.5)).astype(np.int16)
+            if b_idx == 2:
+                ht_h = cur_h.copy()
+                ht_a = cur_a.copy()
+
+        max_neg_rho = -min(0.16, 0.65 / max(0.45, float(lh) * float(la)))
+        rho_c = max(max_neg_rho, min(0.06, float(rho) * 0.82))
+        w = np.ones(n, dtype=np.float64)
+        w = np.where((cur_h == 0) & (cur_a == 0), max(0.25, 1.0 - lh * la * rho_c), w)
+        w = np.where((cur_h == 1) & (cur_a == 0), max(0.25, 1.0 + la * rho_c), w)
+        w = np.where((cur_h == 0) & (cur_a == 1), max(0.25, 1.0 + lh * rho_c), w)
+        w = np.where((cur_h == 1) & (cur_a == 1), max(0.25, 1.0 - rho_c), w)
+        ws = float(w.sum()) or float(n)
+        ft_tot = cur_h + cur_a
+        p1 = float(w[cur_h > cur_a].sum()) / ws
+        px = float(w[cur_h == cur_a].sum()) / ws
+        p2 = max(0.005, 1.0 - p1 - px)
+        kg = float(w[(cur_h >= 1) & (cur_a >= 1)].sum()) / ws
+        o25 = float(w[ft_tot >= 3].sum()) / ws
+        return {
+            "MS 1": p1, "MS X": px, "MS 2": p2,
+            "ÇŞ 1X": min(0.98, p1 + px), "ÇŞ X2": min(0.98, p2 + px),
+            "1.5 Üst": float(w[ft_tot >= 2].sum()) / ws,
+            "2.5 Üst": o25, "2.5 Alt": max(0.01, 1.0 - o25),
+            "3.5 Alt": float(w[ft_tot <= 3].sum()) / ws,
+            "KG Var": kg, "KG Yok": max(0.01, 1.0 - kg),
+            "İY 0.5 Üst": float(w[(ht_h + ht_a) >= 1].sum()) / ws,
+        }
+    except Exception:
+        return {}
+
+
+def _blend_dc_mc_hybrid(dc_probs: dict, mc_probs: dict, w_dc: float = 0.65) -> dict:
+    """v32.0 Hibrit Kalibrasyon: Analitik Dixon-Coles (%65) + Monte Carlo (%35) birleştirmesi."""
+    if not mc_probs:
+        return dict(dc_probs)
+    w_mc = 1.0 - float(w_dc)
+    out = dict(dc_probs)
+    for k in ("MS 1", "MS X", "MS 2", "1.5 Üst", "2.5 Üst", "2.5 Alt", "3.5 Alt", "KG Var", "KG Yok", "İY 0.5 Üst"):
+        if k in out and k in mc_probs:
+            out[k] = float(w_dc) * float(out[k]) + w_mc * float(mc_probs[k])
+    s1x2 = max(1e-6, out["MS 1"] + out["MS X"] + out["MS 2"])
+    out["MS 1"] /= s1x2
+    out["MS X"] /= s1x2
+    out["MS 2"] /= s1x2
+    out["ÇŞ 1X"] = min(0.98, out["MS 1"] + out["MS X"])
+    out["ÇŞ X2"] = min(0.98, out["MS 2"] + out["MS X"])
+    out["2.5 Alt"] = max(0.01, 1.0 - out["2.5 Üst"])
+    out["KG Yok"] = max(0.01, 1.0 - out["KG Var"])
+    return out
+
+
 def dixon_coles_probabilities(
     lh: float,
     la: float,
@@ -1682,6 +1808,16 @@ def quant_evaluate_match(
         la=final_la,
         learned_rho=raw_learned_rho,
     )
+    _is_cup_lg = is_cup_competition(league)
+
+    def _compute_hybrid_dc_mc(lh_v, la_v, kap_v):
+        _dc_a = dixon_coles_probabilities(lh_v, la_v, rho=rho, ht_share=league_ht_share, r_disp=r_nb_match)
+        _mc_a = _fast_mc_calibration_probs(
+            lh_v, la_v, rho=rho, ht_share=league_ht_share, kappa=kap_v, is_cup=_is_cup_lg, iterations=4000
+        )
+        return _blend_dc_mc_hybrid(_dc_a, _mc_a, w_dc=0.65)
+
+    # İlk analitik DC (ML özellik vektörü için); hibrit %65 DC / %35 MC nihai lambda sonrası tek seferde çalıştırılır
     dc_probs = dixon_coles_probabilities(final_lh, final_la, rho=rho, ht_share=league_ht_share, r_disp=r_nb_match)
 
     # Eksik market olasılıklarını DC ile tamamla
@@ -1787,16 +1923,17 @@ def quant_evaluate_match(
 
         final_lh = max(0.30, min(3.70, 0.78 * anc_lh + 0.22 * final_lh + miss_adj_h))
         final_la = max(0.24, min(3.40, 0.78 * anc_la + 0.22 * final_la + miss_adj_a))
-        dc_probs = dixon_coles_probabilities(final_lh, final_la, rho=rho, ht_share=league_ht_share, r_disp=r_nb_match)
-        # v31.0 Overdispersion Aşırı-Özgüven Freni: Favori > %72 ise Negatif Binom dağılımıyla (%28 pay) harmanla
+        dc_probs = _compute_hybrid_dc_mc(final_lh, final_la, league_disp)
+        # v32.0 Hibrit %65 DC / %35 MC + Aşırı-Özgüven Freni: ML çıktısı da hibrit DC+MC dağılımıyla dengelenir
         if max(cal_p1, cal_p2) > 0.70:
-            cal_p1 = 0.72 * cal_p1 + 0.28 * dc_probs["MS 1"]
-            cal_px = 0.72 * cal_px + 0.28 * dc_probs["MS X"]
-            cal_p2 = 0.72 * cal_p2 + 0.28 * dc_probs["MS 2"]
+            cal_p1 = 0.70 * cal_p1 + 0.30 * dc_probs["MS 1"]
+            cal_px = 0.70 * cal_px + 0.30 * dc_probs["MS X"]
+            cal_p2 = 0.70 * cal_p2 + 0.30 * dc_probs["MS 2"]
             s_ov = max(1e-6, cal_p1 + cal_px + cal_p2)
             cal_p1, cal_px, cal_p2 = cal_p1 / s_ov, cal_px / s_ov, cal_p2 / s_ov
     else:
         ml_bin = {}
+        dc_probs = _compute_hybrid_dc_mc(final_lh, final_la, league_disp)
         blend_1x2_raw = [
             alpha_mkt * mkt_p1 + (1.0 - alpha_mkt) * dc_probs["MS 1"],
             alpha_mkt * mkt_px + (1.0 - alpha_mkt) * dc_probs["MS X"],
@@ -1821,7 +1958,7 @@ def quant_evaluate_match(
         anc_lh2, anc_la2 = solve_implied_lambdas(cal_p1, cal_px, cal_p2, mkt_po25, rho=rho, p_btts=mkt_pkg)
         final_lh = round(0.75 * anc_lh2 + 0.25 * final_lh, 3)
         final_la = round(0.75 * anc_la2 + 0.25 * final_la, 3)
-        dc_probs = dixon_coles_probabilities(final_lh, final_la, rho=rho, ht_share=league_ht_share)
+        dc_probs = _compute_hybrid_dc_mc(final_lh, final_la, league_disp)
 
     # v22.0 Kapalı-Devre Lig xG Hata Hafızası + Gerçek Hava / Motivasyon / Haber Krizi Modülatörleri
     # NOT: ml_used=True olsa BİLE ligin kendi son hataları ve gerçek hava/kriz/hedef faktörleri işlenir!
@@ -1882,7 +2019,7 @@ def quant_evaluate_match(
     if xg_modified:
         final_lh = round(final_lh, 3)
         final_la = round(final_la, 3)
-        dc_probs = dixon_coles_probabilities(final_lh, final_la, rho=rho, ht_share=league_ht_share)
+        dc_probs = _compute_hybrid_dc_mc(final_lh, final_la, league_disp)
         cal_p1 = 0.82 * cal_p1 + 0.18 * dc_probs["MS 1"]
         cal_px = 0.82 * cal_px + 0.18 * dc_probs["MS X"]
         cal_p2 = 0.82 * cal_p2 + 0.18 * dc_probs["MS 2"]
@@ -1890,12 +2027,12 @@ def quant_evaluate_match(
         cal_p1, cal_px, cal_p2 = cal_p1 / cp_sum, cal_px / cp_sum, cal_p2 / cp_sum
 
     # v23.0 Kupa & Eleme Rotasyon Sıkıştırması (Kupalarda rotasyon kaynaklı sürprizlere karşı xG farkını %20 törpüler + varyansı açar)
-    if is_cup_competition(league):
+    if _is_cup_lg:
         m_lam_cup = 0.5 * (final_lh + final_la)
         final_lh = round(max(0.28, m_lam_cup + (final_lh - m_lam_cup) * 0.80), 3)
         final_la = round(max(0.22, m_lam_cup + (final_la - m_lam_cup) * 0.80), 3)
         league_disp = max(8.0, float(league_disp) * 0.75)
-        dc_probs = dixon_coles_probabilities(final_lh, final_la, rho=rho, ht_share=league_ht_share)
+        dc_probs = _compute_hybrid_dc_mc(final_lh, final_la, league_disp)
         cal_p1 = 0.84 * cal_p1 + 0.16 * dc_probs["MS 1"]
         cal_px = 0.84 * cal_px + 0.16 * dc_probs["MS X"]
         cal_p2 = 0.84 * cal_p2 + 0.16 * dc_probs["MS 2"]
@@ -1924,17 +2061,17 @@ def quant_evaluate_match(
         offered_odds["MS X"] = round(float(r.get("X") or ox), 2)
     if float(r.get("2") or o2 or 0) >= 1.12:
         offered_odds["MS 2"] = round(float(r.get("2") or o2), 2)
-    if float(r.get("ÇŞ 1X") or 0) >= 1.16:
+    if float(r.get("ÇŞ 1X") or 0) >= 1.12:
         offered_odds["ÇŞ 1X"] = round(float(r["ÇŞ 1X"]), 2)
-    if float(r.get("ÇŞ X2") or 0) >= 1.16:
+    if float(r.get("ÇŞ X2") or 0) >= 1.12:
         offered_odds["ÇŞ X2"] = round(float(r["ÇŞ X2"]), 2)
-    if float(r.get("1.5 Üst") or 0) >= 1.16:
+    if float(r.get("1.5 Üst") or 0) >= 1.12:
         offered_odds["1.5 Üst"] = round(float(r["1.5 Üst"]), 2)
     if float(r.get("Üst") or o25 or 0) >= 1.18:
         offered_odds["2.5 Üst"] = round(float(r.get("Üst") or o25), 2)
     if float(r.get("Alt") or u25 or 0) >= 1.18:
         offered_odds["2.5 Alt"] = round(float(r.get("Alt") or u25), 2)
-    if float(r.get("3.5 Alt") or 0) >= 1.18:
+    if float(r.get("3.5 Alt") or 0) >= 1.14:
         offered_odds["3.5 Alt"] = round(float(r["3.5 Alt"]), 2)
     if float(r.get("KG Var") or kg_var or 0) >= 1.18:
         offered_odds["KG Var"] = round(float(r.get("KG Var") or kg_var), 2)
@@ -2007,10 +2144,10 @@ def quant_evaluate_match(
         elif w_sev == "MODERATE" and mkt_name in ("2.5 Üst", "KG Var"):
             p_true = max(0.10, p_true * 0.96)
 
-        # v22.0 Yapısal Hata Önleme Kapıları (Veritabanındaki ÇŞ 1X %51.5 ve 1.5 Üst %60.2 hatalarını kapatır!)
-        if mkt_name == "ÇŞ 1X" and (cal_p2 > cal_p1 + 0.02 or p_true < 0.68):
+        # v32.0 Yapısal Hata Önleme Kapıları (ÇŞ 1X/X2 >= %62 eşiği)
+        if mkt_name == "ÇŞ 1X" and (cal_p2 > cal_p1 + 0.02 or p_true < 0.62):
             continue
-        if mkt_name == "ÇŞ X2" and (cal_p1 > cal_p2 + 0.02 or p_true < 0.68):
+        if mkt_name == "ÇŞ X2" and (cal_p1 > cal_p2 + 0.02 or p_true < 0.62):
             continue
         if mkt_name == "1.5 Üst" and (final_lh + final_la) < 2.45:
             continue
@@ -2207,31 +2344,38 @@ def quant_evaluate_match(
     )
 
     clean_cands = [c for c in candidates if not c.get("error_blocked")] or candidates
-    # Öncelikle matematiksel olasılığı istatistiksel eşiğin üzerindeki sağlam pazarlar (ÇŞ, 1.5 Üst, 2.5 Alt/Üst, 3.5 Alt, KG Var)
+    # v32.0: Yalnızca olasılığı >= %62 olan sağlam ana pazarlar (ÇŞ 1X/X2, 1.5 Üst, 2.5 Alt/Üst, 3.5 Alt, KG Var;
+    # düşük varyansta net MS 1/2). Beraberlik yalnızca Sistem Beraberlik Kuponunda değerlendirilir; eşik altı -> PAS GEÇ!
+    main_safe_markets = ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt", "2.5 Üst", "2.5 Alt", "KG Var")
     viable_main = [
         c for c in clean_cands
         if (
-            (c["market"] in ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt") and 1.16 <= c["odd"] <= 2.15 and c["p_true"] >= 70.0)
-            or (c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var") and 1.25 <= c["odd"] <= 2.25 and c["p_true"] >= 62.0)
-            or (c["market"] in ("MS 1", "MS 2") and 1.20 <= c["odd"] <= 2.10 and c["p_true"] >= 65.0 and variance_profile["variance_index"] < 66.0)
-            or (c["market"] == "MS X" and 2.55 <= c["odd"] <= 3.70 and c["p_true"] >= 30.5 and abs(cal_p1 - cal_p2) <= 0.11 and (final_lh + final_la) <= 2.58 and c["ev_pct"] >= -6.0)
+            (c["market"] in ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt") and 1.12 <= c["odd"] <= 2.20 and c["p_true"] >= 62.0)
+            or (c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var") and 1.22 <= c["odd"] <= 2.25 and c["p_true"] >= 62.0)
+            or (c["market"] in ("MS 1", "MS 2") and 1.14 <= c["odd"] <= 2.10 and c["p_true"] >= 64.0 and variance_profile["variance_index"] < 66.0)
         )
     ]
     if not viable_main and not variance_profile["is_unpredictable"]:
-        # İkinci geçiş: yalnızca pozitif Value (+EV >= +2%) ve P_true >= %58 olan sağlam pazarlar
         viable_main = [
             c for c in clean_cands
-            if 1.18 <= c["odd"] <= 2.25 and c["p_true"] >= 58.0 and c["ev_pct"] >= 2.0
+            if c["market"] in main_safe_markets and 1.14 <= c["odd"] <= 2.25 and c["p_true"] >= 62.0 and c["ev_pct"] >= 0.0
         ]
 
     is_unpredictable = False
     pass_reason = ""
-    if variance_profile["is_unpredictable"] and not any(c["p_true"] >= 77.0 and c["market"] in ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt") for c in viable_main):
+    ent_pct_val = round(entropy_norm * 100.0, 1)
+    high_entropy_block = (ent_pct_val >= 95.0 and max(cal_p1, cal_px, cal_p2) < 0.48) and not any(
+        c["p_true"] >= 72.0 and c["market"] in ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt") for c in viable_main
+    )
+    if high_entropy_block:
+        is_unpredictable = True
+        pass_reason = f"Yüksek Entropi (%{ent_pct_val}): 3 ihtimal birbirine çok yakın -> Pas Geç"
+    elif variance_profile["is_unpredictable"] and not any(c["p_true"] >= 74.0 and c["market"] in ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt") for c in viable_main):
         is_unpredictable = True
         pass_reason = f"Yüksek Sürpriz Varyansı (%{variance_profile['variance_index']:.0f}): " + (", ".join(variance_profile["flags"][:2]) or "Dengesiz/kaotik maç")
     elif not viable_main:
         is_unpredictable = True
-        pass_reason = f"Hiçbir pazar istatistiksel güven/değer eşiğini geçemedi (Varyans %{variance_profile['variance_index']:.0f}) -> Pas Geç"
+        pass_reason = f"%62+ güvenli ana pazar bulunamadı (Varyans %{variance_profile['variance_index']:.0f}) -> Pas Geç"
 
     if is_unpredictable:
         best = {
@@ -2253,8 +2397,12 @@ def quant_evaluate_match(
         viable_main.sort(key=lambda x: x["quality"], reverse=True)
         best = viable_main[0]
 
-    # B) Banko Emniyet Seçimi (Kupon 1 için 1.24 - 1.75 bandında hata-kilitsiz en yüksek P_true'lu tekli net pazar)
-    safe_pool = [c for c in clean_cands if 1.24 <= c["odd"] <= 1.75 and "&" not in c["market"]]
+    # B) v32.0 safe_pick: En yüksek gerçekleşme olasılıklı tekli güvenli pazar (ÇŞ 1X/X2, 1.5 Üst, 3.5 Alt, KG Var; P_true >= %62)
+    safe_markets_v32 = ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt", "KG Var")
+    safe_pool = [
+        c for c in clean_cands
+        if c["market"] in safe_markets_v32 and 1.12 <= c["odd"] <= 2.15 and c["p_true"] >= 62.0 and "&" not in c["market"]
+    ]
     safe_pool.sort(key=lambda x: (x["p_true"], x["ev_pct"]), reverse=True)
     safe_pick = safe_pool[0] if safe_pool else best
 
@@ -2582,15 +2730,13 @@ def run_vectorized_football_simulation(
     lam_h = max(0.25, min(4.20, float(lam_h)))
     lam_a = max(0.20, min(3.85, float(lam_a)))
     ht_share = max(0.42, min(0.45, float(ht_share or 0.438)))
-    kappa = max(10.0, min(24.0, float(dispersion or 15.0)))
-    # Takım-bazlı Negatif Binom dağılım parametresi r_team (Var = mu + mu^2 / r_team — 0-0 aşırı şişmeden favori özgüvenini kırar)
-    r_team = max(9.5, min(18.0, kappa * 1.10))
+    kappa = max(10.0, min(26.0, float(dispersion or 15.0)))
     if is_cup:
-        kappa = max(8.0, kappa * 0.78)
-        r_team = max(7.5, r_team * 0.80)
+        kappa = max(8.0, kappa * 0.80)
         m_lc = 0.5 * (lam_h + lam_a)
         lam_h = max(0.25, m_lc + (lam_h - m_lc) * 0.88)
         lam_a = max(0.20, m_lc + (lam_a - m_lc) * 0.88)
+    r_team = kappa
     block_w = _build_6block_weights(ht_share)
     r = rates or {}
 
@@ -2610,7 +2756,7 @@ def run_vectorized_football_simulation(
     variance_profile = compute_match_variance_profile(
         entropy_pct=75.0,
         uncertainty_avg=0.5 * (float(uncertainty_h or 0.22) + float(uncertainty_a or 0.22)),
-        r_disp=r_team,
+        r_disp=kappa,
         is_cup=is_cup,
         horizon_status=horizon_status,
         ev_flag=ev_flag,
@@ -2620,57 +2766,30 @@ def run_vectorized_football_simulation(
         import numpy as np
         rng = np.random.default_rng(seed)
 
-        # 1) NEGATİF BİNOM (GAMMA-POISSON KARIŞIMI) OVERDISPERSION KATMANI:
-        #    shared_tempo (maç açıklığı) x exec_h/exec_a (bağımsız takım bitiricilik/kaleci/şans varyansı)
-        shared_tempo = rng.gamma(shape=kappa, scale=1.0 / kappa, size=n).astype(np.float32)
-        exec_h_1h = rng.gamma(shape=r_team, scale=1.0 / r_team, size=n).astype(np.float32)
-        exec_a_1h = rng.gamma(shape=r_team, scale=1.0 / r_team, size=n).astype(np.float32)
-        # İkinci yarıda taktik değişim / yorgunluk / oyuncu değişiklikleri nedeniyle taze yarı-bağımsız gürültü
-        r_h2 = max(7.0, r_team * 1.25)
-        exec_h_2h = np.float32(0.55) * exec_h_1h + np.float32(0.45) * rng.gamma(shape=r_h2, scale=1.0 / r_h2, size=n).astype(np.float32)
-        exec_a_2h = np.float32(0.55) * exec_a_1h + np.float32(0.45) * rng.gamma(shape=r_h2, scale=1.0 / r_h2, size=n).astype(np.float32)
-
-        tempo_h1 = shared_tempo * exec_h_1h
-        tempo_a1 = shared_tempo * exec_a_1h
-        tempo_h2 = shared_tempo * exec_h_2h
-        tempo_a2 = shared_tempo * exec_a_2h
-
+        # 1) v32.0 TEK-GAMMA VARYANS SIKIŞTIRMA (Çift Gamma shared*exec çarpımı kaldırıldı!):
+        #    Tek bir kalibreli Gamma(kappa) dağılımı kullanarak aşırı varyans patlamasını önler.
         uh = float(uncertainty_h or 0.22)
         ua = float(uncertainty_a or 0.22)
-        if uh > 0.22:
-            kp_h = max(4.5, min(50.0, 1.0 / ((uh - 0.10) ** 2)))
-            post_h = np.clip(rng.gamma(kp_h, 1.0 / kp_h, size=n).astype(np.float32), 0.50, 1.70)
-            post_h /= max(0.6, float(post_h.mean()))
-            tempo_h1 *= post_h
-            tempo_h2 *= post_h
-        if ua > 0.22:
-            kp_a = max(4.5, min(50.0, 1.0 / ((ua - 0.10) ** 2)))
-            post_a = np.clip(rng.gamma(kp_a, 1.0 / kp_a, size=n).astype(np.float32), 0.50, 1.70)
-            post_a /= max(0.6, float(post_a.mean()))
-            tempo_a1 *= post_a
-            tempo_a2 *= post_a
+        k_h = max(7.5, kappa / (1.0 + max(0.0, uh - 0.22) * 1.4))
+        k_a = max(7.5, kappa / (1.0 + max(0.0, ua - 0.22) * 1.4))
+        tempo_h = rng.gamma(shape=k_h, scale=1.0 / k_h, size=n).astype(np.float32)
+        tempo_a = rng.gamma(shape=k_a, scale=1.0 / k_a, size=n).astype(np.float32)
 
-        # v31.0 Favori Şans/Kaleci/Düşük-Blok Sürpriz Şoku (|lam_h - lam_a| >= 0.65 tüm favorilerde %6.5 olasılık!)
+        # v32.0 Gerçekçi Sürpriz Şoku: 0.68 / 1.24 yerine kalibreli 0.84 / 1.12 bandı!
         lam_gap = abs(lam_h - lam_a)
         if lam_gap >= 0.65:
-            shock_prob = min(0.085, 0.048 + 0.022 * lam_gap)
+            shock_prob = min(0.080, 0.045 + 0.020 * lam_gap)
             upset_shock = rng.random(n) < shock_prob
             if lam_h > lam_a:
-                tempo_h1 = np.where(upset_shock, tempo_h1 * np.float32(0.68), tempo_h1)
-                tempo_h2 = np.where(upset_shock, tempo_h2 * np.float32(0.72), tempo_h2)
-                tempo_a1 = np.where(upset_shock, tempo_a1 * np.float32(1.24), tempo_a1)
-                tempo_a2 = np.where(upset_shock, tempo_a2 * np.float32(1.20), tempo_a2)
+                tempo_h = np.where(upset_shock, tempo_h * np.float32(0.84), tempo_h)
+                tempo_a = np.where(upset_shock, tempo_a * np.float32(1.12), tempo_a)
             else:
-                tempo_a1 = np.where(upset_shock, tempo_a1 * np.float32(0.68), tempo_a1)
-                tempo_a2 = np.where(upset_shock, tempo_a2 * np.float32(0.72), tempo_a2)
-                tempo_h1 = np.where(upset_shock, tempo_h1 * np.float32(1.24), tempo_h1)
-                tempo_h2 = np.where(upset_shock, tempo_h2 * np.float32(1.20), tempo_h2)
+                tempo_a = np.where(upset_shock, tempo_a * np.float32(0.84), tempo_a)
+                tempo_h = np.where(upset_shock, tempo_h * np.float32(1.12), tempo_h)
 
-        # Ortalama-koruyan normalizasyon (beklenen gol toplamını korurken varyansı/kuyrukları canlı tutar)
-        tempo_h1 /= max(0.5, float(tempo_h1.mean()))
-        tempo_a1 /= max(0.5, float(tempo_a1.mean()))
-        tempo_h2 /= max(0.5, float(tempo_h2.mean()))
-        tempo_a2 /= max(0.5, float(tempo_a2.mean()))
+        # Ortalama-koruyan normalizasyon
+        tempo_h /= max(0.5, float(tempo_h.mean()))
+        tempo_a /= max(0.5, float(tempo_a.mean()))
 
         cur_h = np.zeros(n, dtype=np.int16)
         cur_a = np.zeros(n, dtype=np.int16)
@@ -2684,19 +2803,16 @@ def run_vectorized_football_simulation(
         block_any_goal = []
 
         # 2) İKİ AŞAMALI KÜMÜLATİF SİMÜLASYON:
-        #    Aşama 1 (b_idx=0,1,2 -> İLK YARI %42-%45 xG) + Aşama 2 (b_idx=3,4,5 -> İKİNCİ YARI %55-%58 xG, İY skoruna koşullu)
+        #    Aşama 1 (b_idx=0,1,2 -> İLK YARI %42-%45) + Aşama 2 (b_idx=3,4,5 -> İKİNCİ YARI %55-%58)
+        #    v32.0: h_trail_1 / a_trail_1 baskısı YALNIZCA son blokta (b_idx == 5) ve 0.075 katsayısıyla!
         pen_per_block_h = ref_pen_rate * 0.54 / 6.0
         pen_per_block_a = ref_pen_rate * 0.46 / 6.0
 
         for b_idx in range(6):
-            is_second_half = (b_idx >= 3)
             urg = np.float32(_BLOCK_URGENCY[b_idx])
             bw = np.float32(block_w[b_idx])
             rhaz = min(0.055, _BLOCK_RED_HAZARD[b_idx] * ref_card_scale)
-            th_cur = tempo_h2 if is_second_half else tempo_h1
-            ta_cur = tempo_a2 if is_second_half else tempo_a1
 
-            # Hakem / Kart Faktörü: Dinamik Kırmızı Kart (çıktığı andan maç sonuna kadar kalıcı!)
             red_h |= (~red_h) & (rng.random(n) < rhaz)
             red_a |= (~red_a) & (rng.random(n) < rhaz)
 
@@ -2704,45 +2820,43 @@ def run_vectorized_football_simulation(
             mh = np.ones(n, dtype=np.float32)
             ma = np.ones(n, dtype=np.float32)
 
-            # Aşama-2 Oyun-Durumu (Game-State Equalizer): İY/anlık skora göre 2. yarı taktik dönüş dinamikleri
-            h_trail_1 = (diff == -1) & is_second_half
-            a_trail_1 = (diff == 1) & is_second_half
-            h_big_lead = (diff >= 2)
-            a_big_lead = (diff <= -2)
+            # v32.0: Gerideki takım baskısı YALNIZCA son bölümde (b_idx == 5: 76'-90+') ve 0.075 katsayısıyla!
+            if b_idx == 5:
+                h_trail_1 = (diff == -1)
+                a_trail_1 = (diff == 1)
+                mh = np.where(h_trail_1, mh * (np.float32(1.0) + np.float32(0.075) * urg), mh)
+                ma = np.where(h_trail_1, ma * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), ma)
+                ma = np.where(a_trail_1, ma * (np.float32(1.0) + np.float32(0.075) * urg), ma)
+                mh = np.where(a_trail_1, mh * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), mh)
+
+            h_big_lead = (diff >= 2) & (b_idx == 5)
+            a_big_lead = (diff <= -2) & (b_idx == 5)
             deadlock_00 = (cur_h == 0) & (cur_a == 0) & (b_idx >= 1) & (b_idx <= 4)
 
-            mh = np.where(h_trail_1, mh * (np.float32(1.0) + np.float32(0.155) * urg), mh)
-            ma = np.where(h_trail_1, ma * np.maximum(np.float32(0.76), np.float32(1.0) - np.float32(0.070) * urg), ma)
-            ma = np.where(a_trail_1, ma * (np.float32(1.0) + np.float32(0.150) * urg), ma)
-            mh = np.where(a_trail_1, mh * np.maximum(np.float32(0.76), np.float32(1.0) - np.float32(0.070) * urg), mh)
-
-            mh = np.where(h_big_lead, mh * np.maximum(np.float32(0.72), np.float32(1.0) - np.float32(0.105) * urg), mh)
-            ma = np.where(a_big_lead, ma * np.maximum(np.float32(0.72), np.float32(1.0) - np.float32(0.105) * urg), ma)
-            mh = np.where(deadlock_00, mh * np.float32(0.965), mh)
-            ma = np.where(deadlock_00, ma * np.float32(0.965), ma)
+            mh = np.where(h_big_lead, mh * np.float32(0.88), mh)
+            ma = np.where(a_big_lead, ma * np.float32(0.88), ma)
+            mh = np.where(deadlock_00, mh * np.float32(0.975), mh)
+            ma = np.where(deadlock_00, ma * np.float32(0.975), ma)
 
             if b_idx > 0:
-                mh = np.where(prev_scored_a, mh * np.float32(1.050), mh)
-                ma = np.where(prev_scored_h, ma * np.float32(1.050), ma)
+                mh = np.where(prev_scored_a, mh * np.float32(1.035), mh)
+                ma = np.where(prev_scored_h, ma * np.float32(1.035), ma)
 
-            # Kırmızı Kart Asimetrisi (daha gerçekçi şok: 10 kişi kalan -%38, rakip +%32)
-            mh = np.where(red_h, mh * np.float32(0.62), mh)
-            ma = np.where(red_h, ma * np.float32(1.32), ma)
-            ma = np.where(red_a, ma * np.float32(0.62), ma)
-            mh = np.where(red_a, mh * np.float32(1.32), mh)
+            mh = np.where(red_h, mh * np.float32(0.66), mh)
+            ma = np.where(red_h, ma * np.float32(1.26), ma)
+            ma = np.where(red_a, ma * np.float32(0.66), ma)
+            mh = np.where(red_a, mh * np.float32(1.26), mh)
 
             mean_mh = max(0.6, float(mh.mean()))
             mean_ma = max(0.6, float(ma.mean()))
             mh /= np.float32(0.20 + 0.80 * mean_mh)
             ma /= np.float32(0.20 + 0.80 * mean_ma)
 
-            # Beklenen penaltı golünü akan oyun hızından düşüp ayrı stokastik hakem penaltı olayı olarak ekle
             open_play_h = max(0.004, lam_h * float(bw) - pen_per_block_h * 0.76)
             open_play_a = max(0.004, lam_a * float(bw) - pen_per_block_a * 0.76)
-            bh = rng.poisson(np.clip(np.float32(open_play_h) * th_cur * mh, 0.003, 3.5)).astype(np.int16)
-            ba = rng.poisson(np.clip(np.float32(open_play_a) * ta_cur * ma, 0.003, 3.5)).astype(np.int16)
+            bh = rng.poisson(np.clip(np.float32(open_play_h) * tempo_h * mh, 0.003, 3.5)).astype(np.int16)
+            ba = rng.poisson(np.clip(np.float32(open_play_a) * tempo_a * ma, 0.003, 3.5)).astype(np.int16)
 
-            # Stokastik Hakem Penaltısı (dönüşüm ~%76)
             bh += (rng.random(n) < (pen_per_block_h * 0.76)).astype(np.int16)
             ba += (rng.random(n) < (pen_per_block_a * 0.76)).astype(np.int16)
 
@@ -2837,10 +2951,16 @@ def run_vectorized_football_simulation(
             "draw_0_0_pct": wpct(ft_tot == 0),
         }
 
-        # 4) Dirichlet / Vektör-Sıcaklık + PAVA Isotonic 1X2 Kalibrasyonu
-        p1_raw = float(w[ms1].sum()) / w_sum
-        px_raw = float(w[msx].sum()) / w_sum
-        p2_raw = float(w[ms2].sum()) / w_sum
+        # 4) v32.0 %65 Analitik Dixon-Coles + %35 200K Monte Carlo Hibrit Birleştirme + Dirichlet Kalibrasyon
+        dc_ref_sim = dixon_coles_probabilities(lam_h, lam_a, rho=rho_c, ht_share=ht_share, r_disp=kappa)
+        p1_mc = float(w[ms1].sum()) / w_sum
+        px_mc = float(w[msx].sum()) / w_sum
+        p2_mc = float(w[ms2].sum()) / w_sum
+        p1_raw = 0.65 * dc_ref_sim["MS 1"] + 0.35 * p1_mc
+        px_raw = 0.65 * dc_ref_sim["MS X"] + 0.35 * px_mc
+        p2_raw = 0.65 * dc_ref_sim["MS 2"] + 0.35 * p2_mc
+        s_hyb = max(1e-6, p1_raw + px_raw + p2_raw)
+        p1_raw, px_raw, p2_raw = p1_raw / s_hyb, px_raw / s_hyb, p2_raw / s_hyb
         q1, qx, q2 = apply_dirichlet_1x2_calibration(
             p1_raw, px_raw, p2_raw,
             temperature=temperature,
@@ -2856,11 +2976,12 @@ def run_vectorized_football_simulation(
         entropy_pct = round(max(0.0, min(1.0, ent_raw / math.log2(3.0))) * 100.0, 1)
         conviction_pct = round(100.0 - entropy_pct, 1)
 
-        # İkili Pazar Platt/Beta Kalibrasyonu
-        o15_raw = float(w[ft_tot >= 2].sum()) / w_sum
-        o25_raw = float(w[ft_tot >= 3].sum()) / w_sum
-        kg_raw = float(w[kg_v].sum()) / w_sum
-        ht05_raw = float(w[ht_tot >= 1].sum()) / w_sum
+        # İkili Pazarlarda da %65 DC / %35 MC Hibrit Kalibrasyonu + Platt
+        o15_raw = 0.65 * dc_ref_sim["1.5 Üst"] + 0.35 * (float(w[ft_tot >= 2].sum()) / w_sum)
+        o25_raw = 0.65 * dc_ref_sim["2.5 Üst"] + 0.35 * (float(w[ft_tot >= 3].sum()) / w_sum)
+        u35_hyb = round((0.65 * dc_ref_sim["3.5 Alt"] + 0.35 * (float(w[ft_tot <= 3].sum()) / w_sum)) * 100.0, 2)
+        kg_raw = 0.65 * dc_ref_sim["KG Var"] + 0.35 * (float(w[kg_v].sum()) / w_sum)
+        ht05_raw = 0.65 * dc_ref_sim["İY 0.5 Üst"] + 0.35 * (float(w[ht_tot >= 1].sum()) / w_sum)
 
         o15_cal = round(apply_binary_market_calibration(o15_raw, "1.5 Üst", market_cal) * 100.0, 2)
         o25_cal = round(apply_binary_market_calibration(o25_raw, "2.5 Üst", market_cal) * 100.0, 2)
@@ -2906,8 +3027,8 @@ def run_vectorized_football_simulation(
             "1.5 Alt": round(max(0.5, 100.0 - o15_cal), 2),
             "2.5 Üst": o25_cal,
             "2.5 Alt": round(max(0.5, 100.0 - o25_cal), 2),
-            "3.5 Üst": wpct(ft_tot >= 4),
-            "3.5 Alt": wpct(ft_tot <= 3),
+            "3.5 Üst": round(max(0.5, 100.0 - u35_hyb), 2),
+            "3.5 Alt": u35_hyb,
             "4.5 Alt": wpct(ft_tot <= 4),
             "0-1 Gol": wpct(ft_tot <= 1),
             "2-3 Gol": wpct((ft_tot >= 2) & (ft_tot <= 3)),
@@ -2954,13 +3075,13 @@ def run_vectorized_football_simulation(
             raw_top_scores, p1_cal, px_cal, p2_cal, o25_cal, lam_h, lam_a
         )
         sim_verdict_mkt, sim_verdict_pct = choose_calibrated_sim_verdict(
-            p1_cal, px_cal, p2_cal, o15_cal, o25_cal, wpct(ft_tot <= 3), kg_cal,
+            p1_cal, px_cal, p2_cal, o15_cal, o25_cal, u35_hyb, kg_cal,
             lam_h, lam_a, blocked_markets=blocked_markets, is_cup=is_cup,
             horizon_status=horizon_status, ev_flag=ev_flag,
             entropy_pct=entropy_pct, variance_index=variance_profile["variance_index"],
             u25_p=round(max(0.5, 100.0 - o25_cal), 2),
         )
-        engine_mode = f"v31.0 Negatif-Binom + Dixon-Coles 2-Aşamalı İY/MS ({n:,} Simülasyon)"
+        engine_mode = f"v32.0 Tek-Gamma + %65 DC / %35 MC Hibrit ({n:,} Simülasyon)"
     except Exception:
         # NumPy yoksa saf Python Negatif Binom + Dixon-Coles analitik yedek
         dc = dixon_coles_probabilities(lam_h, lam_a, rho=rho, ht_share=ht_share, r_disp=r_team)
@@ -3180,34 +3301,24 @@ def batch_simulate_bulletin_matches(
             for x in match_specs
         ], dtype=np.float64), -0.20, 0.06)[:, None]
 
-        # v31.0 Negatif Binom (Gamma-Poisson) takım overdispersion + ortak maç temposu (çift saymasız)
+        # v32.0 Tek-Gamma Varyans Sıkılaştırma (shared*exec çift Gamma kaldırıldı!)
         is_cup_arr = np.array([bool(x.get("is_cup")) for x in match_specs], dtype=np.bool_)
-        raw_kappa = np.clip(np.array([float(x.get("dispersion") or 15.0) for x in match_specs], dtype=np.float64), 10.0, 24.0)
-        kappa_arr = np.clip(np.where(is_cup_arr, raw_kappa * 0.78, raw_kappa), 8.0, 24.0)[:, None]
-        r_team_arr = np.clip(kappa_arr * 1.10, 8.5, 18.0)
-        shared_t = rng.gamma(shape=kappa_arr, scale=1.0 / kappa_arr, size=(m_cnt, n)).astype(np.float32)
-        exec_h = rng.gamma(shape=r_team_arr, scale=1.0 / r_team_arr, size=(m_cnt, n)).astype(np.float32)
-        exec_a = rng.gamma(shape=r_team_arr, scale=1.0 / r_team_arr, size=(m_cnt, n)).astype(np.float32)
-        tempo_h = shared_t * exec_h
-        tempo_a = shared_t * exec_a
+        raw_kappa = np.clip(np.array([float(x.get("dispersion") or 15.0) for x in match_specs], dtype=np.float64), 10.0, 26.0)
+        kappa_arr = np.clip(np.where(is_cup_arr, raw_kappa * 0.80, raw_kappa), 8.0, 26.0)[:, None]
         uh_arr = np.array([float(x.get("uncertainty_h") or 0.22) for x in match_specs], dtype=np.float64)
         ua_arr = np.array([float(x.get("uncertainty_a") or 0.22) for x in match_specs], dtype=np.float64)
-        if bool((uh_arr > 0.22).any()):
-            kh_arr = np.clip(1.0 / np.square(np.maximum(0.10, uh_arr - 0.10)), 4.5, 50.0)[:, None]
-            post_h = np.clip(rng.gamma(kh_arr, 1.0 / kh_arr, size=(m_cnt, n)).astype(np.float32), 0.50, 1.70)
-            post_h /= np.maximum(np.float32(0.6), post_h.mean(axis=1, keepdims=True))
-            tempo_h = np.where((uh_arr > 0.22)[:, None], tempo_h * post_h, tempo_h)
-        if bool((ua_arr > 0.22).any()):
-            ka_arr = np.clip(1.0 / np.square(np.maximum(0.10, ua_arr - 0.10)), 4.5, 50.0)[:, None]
-            post_a = np.clip(rng.gamma(ka_arr, 1.0 / ka_arr, size=(m_cnt, n)).astype(np.float32), 0.50, 1.70)
-            post_a /= np.maximum(np.float32(0.6), post_a.mean(axis=1, keepdims=True))
-            tempo_a = np.where((ua_arr > 0.22)[:, None], tempo_a * post_a, tempo_a)
+        kh_eff = np.clip(kappa_arr / (1.0 + np.maximum(0.0, uh_arr - 0.22)[:, None] * 1.4), 7.5, 26.0)
+        ka_eff = np.clip(kappa_arr / (1.0 + np.maximum(0.0, ua_arr - 0.22)[:, None] * 1.4), 7.5, 26.0)
+        r_team_arr = kappa_arr
+        tempo_h = rng.gamma(shape=kh_eff, scale=1.0 / kh_eff, size=(m_cnt, n)).astype(np.float32)
+        tempo_a = rng.gamma(shape=ka_eff, scale=1.0 / ka_eff, size=(m_cnt, n)).astype(np.float32)
 
+        # v32.0 Gerçekçi 0.84 / 1.12 Sürpriz Şoku
         heavy_h = (lh - la) >= np.float32(0.65)
         heavy_a = (la - lh) >= np.float32(0.65)
-        upset_r = rng.random((m_cnt, n)) < 0.062
-        tempo_h = np.where(heavy_h & upset_r, tempo_h * np.float32(0.70), np.where(heavy_a & upset_r, tempo_h * np.float32(1.22), tempo_h))
-        tempo_a = np.where(heavy_h & upset_r, tempo_a * np.float32(1.22), np.where(heavy_a & upset_r, tempo_a * np.float32(0.70), tempo_a))
+        upset_r = rng.random((m_cnt, n)) < 0.060
+        tempo_h = np.where(heavy_h & upset_r, tempo_h * np.float32(0.84), np.where(heavy_a & upset_r, tempo_h * np.float32(1.12), tempo_h))
+        tempo_a = np.where(heavy_h & upset_r, tempo_a * np.float32(1.12), np.where(heavy_a & upset_r, tempo_a * np.float32(0.84), tempo_a))
         tempo_h /= np.maximum(np.float32(0.5), tempo_h.mean(axis=1, keepdims=True))
         tempo_a /= np.maximum(np.float32(0.5), tempo_a.mean(axis=1, keepdims=True))
 
@@ -3237,16 +3348,16 @@ def batch_simulate_bulletin_matches(
             mh = np.ones((m_cnt, n), dtype=np.float32)
             ma = np.ones((m_cnt, n), dtype=np.float32)
 
-            if b_idx >= 2:
+            # v32.0: Gerideki takım baskısı YALNIZCA son çeyrekte (b_idx == 3: 71'-90+') ve 0.075 katsayısıyla!
+            if b_idx == 3:
                 h_tr1 = (diff == -1)
                 a_tr1 = (diff == 1)
-                mh = np.where(h_tr1, mh * (np.float32(1.0) + np.float32(0.135) * urg), mh)
-                ma = np.where(h_tr1, ma * np.maximum(np.float32(0.80), np.float32(1.0) - np.float32(0.055) * urg), ma)
-                ma = np.where(a_tr1, ma * (np.float32(1.0) + np.float32(0.130) * urg), ma)
-                mh = np.where(a_tr1, mh * np.maximum(np.float32(0.80), np.float32(1.0) - np.float32(0.055) * urg), mh)
-
-            mh = np.where(diff >= 2, mh * np.maximum(np.float32(0.76), np.float32(1.0) - np.float32(0.095) * urg), mh)
-            ma = np.where(diff <= -2, ma * np.maximum(np.float32(0.76), np.float32(1.0) - np.float32(0.095) * urg), ma)
+                mh = np.where(h_tr1, mh * (np.float32(1.0) + np.float32(0.075) * urg), mh)
+                ma = np.where(h_tr1, ma * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), ma)
+                ma = np.where(a_tr1, ma * (np.float32(1.0) + np.float32(0.075) * urg), ma)
+                mh = np.where(a_tr1, mh * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), mh)
+                mh = np.where(diff >= 2, mh * np.float32(0.88), mh)
+                ma = np.where(diff <= -2, ma * np.float32(0.88), ma)
 
             if b_idx in (1, 2):
                 d00 = (cur_h == 0) & (cur_a == 0)
@@ -3341,8 +3452,19 @@ def batch_simulate_bulletin_matches(
                 for idx in top_idx if bins[idx] > 0
             ]
 
+            # v32.0: Toplu simülasyonda da %65 Analitik Dixon-Coles / %35 Monte Carlo hibriti
+            dc_i = dixon_coles_probabilities(
+                float(lh[i, 0]), float(la[i, 0]),
+                rho=float(rho_eff_arr[i, 0]),
+                ht_share=float(ht_s[i, 0]),
+                r_disp=float(kappa_arr[i, 0]),
+            )
+            h1_hyb = 0.65 * dc_i["MS 1"] + 0.35 * float(p_ms1_raw[i])
+            hx_hyb = 0.65 * dc_i["MS X"] + 0.35 * float(p_msx_raw[i])
+            h2_hyb = 0.65 * dc_i["MS 2"] + 0.35 * float(p_ms2_raw[i])
+            hs_hyb = max(1e-6, h1_hyb + hx_hyb + h2_hyb)
             q1, qx, q2 = apply_dirichlet_1x2_calibration(
-                float(p_ms1_raw[i]), float(p_msx_raw[i]), float(p_ms2_raw[i]),
+                h1_hyb / hs_hyb, hx_hyb / hs_hyb, h2_hyb / hs_hyb,
                 temperature=temperature,
                 dirichlet_params=dirichlet_params,
                 isotonic_knots=isotonic_knots,
@@ -3352,11 +3474,17 @@ def batch_simulate_bulletin_matches(
             a_p = round(max(0.0, 100.0 - h_p - d_p), 1)
             ent_norm = max(0.0, min(1.0, -sum(p * math.log2(max(1e-6, p)) for p in (q1, qx, q2)) / math.log2(3.0)))
 
-            o15_p = round(apply_binary_market_calibration(float(p_o15_raw[i]), "1.5 Üst", market_cal) * 100.0, 1)
-            o25_p = round(apply_binary_market_calibration(float(p_o25_raw[i]), "2.5 Üst", market_cal) * 100.0, 1)
-            u35_p = float(p_u35[i])
-            kg_p = round(apply_binary_market_calibration(float(p_btts_raw[i]), "KG Var", market_cal) * 100.0, 1)
-            ht_p = round(apply_binary_market_calibration(float(p_ht05_raw[i]), "İY 0.5 Üst", market_cal) * 100.0, 1)
+            o15_hyb = 0.65 * dc_i["1.5 Üst"] + 0.35 * float(p_o15_raw[i])
+            o25_hyb = 0.65 * dc_i["2.5 Üst"] + 0.35 * float(p_o25_raw[i])
+            u35_hyb_i = round((0.65 * dc_i["3.5 Alt"] + 0.35 * (float(p_u35[i]) / 100.0)) * 100.0, 1)
+            kg_hyb = 0.65 * dc_i["KG Var"] + 0.35 * float(p_btts_raw[i])
+            ht_hyb = 0.65 * dc_i["İY 0.5 Üst"] + 0.35 * float(p_ht05_raw[i])
+
+            o15_p = round(apply_binary_market_calibration(o15_hyb, "1.5 Üst", market_cal) * 100.0, 1)
+            o25_p = round(apply_binary_market_calibration(o25_hyb, "2.5 Üst", market_cal) * 100.0, 1)
+            u35_p = u35_hyb_i
+            kg_p = round(apply_binary_market_calibration(kg_hyb, "KG Var", market_cal) * 100.0, 1)
+            ht_p = round(apply_binary_market_calibration(ht_hyb, "İY 0.5 Üst", market_cal) * 100.0, 1)
             h2_p = float(p_h205[i])
 
             htft_opts = [
