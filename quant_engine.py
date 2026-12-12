@@ -3311,6 +3311,41 @@ def evaluate_draw_and_htft_radar(
     }
 
 
+# v30.1 İzotonik (PAVA) Beraberlik Kalibrasyonu — 3Y walk-forward 19.725 maç:
+# Ham puan -> gerçekleşen beraberlik oranı. Ham model üst bantta aşırı iddialıydı
+# (örn. ham %34.9 -> gerçek %30.4), alt bantta ise çekingendi (ham %12.3 -> gerçek %15.8).
+_DRAW_ISO_KNOTS = (
+    (12.3, 15.8), (15.1, 17.2), (18.0, 23.3), (22.0, 25.1), (25.0, 26.6),
+    (27.0, 27.5), (28.9, 29.0), (30.9, 29.9), (32.8, 30.3), (34.9, 30.6),
+    (37.6, 34.2), (46.0, 36.0),
+)
+
+
+def calibrate_draw_probability(raw_pct: float) -> float:
+    """Ham beraberlik puanını (yüzde) 3 yıllık gerçek sonuçlara göre kalibre eder."""
+    x = float(raw_pct or 0.0)
+    kn = _DRAW_ISO_KNOTS
+    if x <= kn[0][0]:
+        return kn[0][1]
+    for (x0, y0), (x1, y1) in zip(kn, kn[1:]):
+        if x <= x1:
+            return round(y0 + (y1 - y0) * (x - x0) / max(1e-9, (x1 - x0)), 1)
+    return kn[-1][1]
+
+
+def poisson_binomial_at_least(probs: list, k: int) -> float:
+    """Bağımsız olaylarda en az k tanesinin gerçekleşme olasılığı (sistem kupon hesabı)."""
+    dist = [1.0]
+    for p in probs:
+        p = max(0.0, min(1.0, float(p)))
+        nxt = [0.0] * (len(dist) + 1)
+        for i, v in enumerate(dist):
+            nxt[i] += v * (1.0 - p)
+            nxt[i + 1] += v * p
+        dist = nxt
+    return float(sum(dist[k:])) if k < len(dist) else 0.0
+
+
 def _parse_form_points(form_str: str) -> tuple:
     """Son 5 form dizgesinden (G/W=3, B/D=1, M/L=0) puan ve maç sayısını çıkarır."""
     s = str(form_str or "").upper()
@@ -3516,7 +3551,9 @@ def compute_draw_quantum_score(
         risk_notes.append("Kupa/eleme formatı varyansı")
 
     raw_p = px_base + parity_sc + u25_sc + lg_sc + tm_sc + form_sc + tempo_val + trap_pen + pundit_sc + ctx_sc
-    p_draw_v30 = round(max(12.0, min(46.0, raw_p * 100.0)), 1)
+    p_raw_pct = round(max(12.0, min(46.0, raw_p * 100.0)), 1)
+    # Gösterilen olasılık = gerçek sonuçlarla kalibre edilmiş (dürüst) olasılık
+    p_draw_v30 = calibrate_draw_probability(p_raw_pct)
     ev_msx_pct = round((ox_v * (p_draw_v30 / 100.0) - 1.0) * 100.0, 1)
 
     # 2.5 Alt / Üst beraberlik kırılımı (3Y ampirik: beraberliklerin %73'ü 2.5 Alt, %27'si 2.5 Üst)
@@ -3528,11 +3565,11 @@ def compute_draw_quantum_score(
         rec_mkt = "MS X (1-1 / 2-2 Tempo)"
         exp_scores = "1-1 / 2-2"
         badge = "🔥 PARİTE + 2.5 ÜST (+%9.35 ROI)"
-    elif p_u25 >= 0.56 and p_draw_v30 >= 30.0:
+    elif p_u25 >= 0.56 and p_raw_pct >= 30.0:
         rec_mkt = "MS X & 2.5 Alt"
         exp_scores = "0-0 / 1-1"
         badge = "🔒 0-0 / 1-1 ALT KİLİDİ"
-    elif is_elite and p_draw_v30 >= 29.0:
+    elif is_elite and p_raw_pct >= 29.0:
         rec_mkt = "MS X"
         exp_scores = "1-1 / 0-0"
         badge = "⚖️ ELİT BERABERLİK RADARI"
@@ -3542,7 +3579,7 @@ def compute_draw_quantum_score(
         badge = "⚖️ MODEL MS X DEĞER"
 
     rank_score = round(
-        p_draw_v30
+        p_raw_pct
         + 0.14 * max(-14.0, min(20.0, ev_msx_pct))
         + (3.8 if is_elite else -1.5)
         + (1.0 if pundit_confluence else 0.0),
@@ -3554,6 +3591,8 @@ def compute_draw_quantum_score(
 
     return {
         "p_draw_v30": p_draw_v30,
+        "p_draw_raw": p_raw_pct,
+        "market_draw_pct": round(px * 100.0, 1),
         "sim_draw_pct": round(sim_d or (px * 100.0), 1),
         "ev_msx_pct": ev_msx_pct,
         "rank_score": rank_score,
