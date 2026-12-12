@@ -2397,14 +2397,49 @@ def quant_evaluate_match(
         viable_main.sort(key=lambda x: x["quality"], reverse=True)
         best = viable_main[0]
 
-    # B) v32.0 safe_pick: En yüksek gerçekleşme olasılıklı tekli güvenli pazar (ÇŞ 1X/X2, 1.5 Üst, 3.5 Alt, KG Var; P_true >= %62)
-    safe_markets_v32 = ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt", "KG Var")
+    # B) v32.1 Pazar Bazlı safe_pick Seçimi:
+    # Piyasanın aşırı düşük oran açtığı ÇŞ 1X ve 3.5 Alt için min p_true >= %74.0;
+    # 1.5 Üst ve ÇŞ X2 için p_true >= %64.0; KG Var için p_true >= %62.0.
+    SAFE_PICK_MIN_P_TRUE = {
+        "ÇŞ 1X": 74.0,
+        "3.5 Alt": 74.0,
+        "1.5 Üst": 64.0,
+        "ÇŞ X2": 64.0,
+        "KG Var": 62.0,
+    }
     safe_pool = [
         c for c in clean_cands
-        if c["market"] in safe_markets_v32 and 1.12 <= c["odd"] <= 2.15 and c["p_true"] >= 62.0 and "&" not in c["market"]
+        if c["market"] in SAFE_PICK_MIN_P_TRUE
+        and 1.12 <= c["odd"] <= 2.15
+        and float(c["p_true"]) >= SAFE_PICK_MIN_P_TRUE[c["market"]]
+        and "&" not in c["market"]
     ]
     safe_pool.sort(key=lambda x: (x["p_true"], x["ev_pct"]), reverse=True)
-    safe_pick = safe_pool[0] if safe_pool else best
+    if safe_pool:
+        safe_pick = safe_pool[0]
+    elif (
+        not is_unpredictable
+        and (
+            best["market"] not in SAFE_PICK_MIN_P_TRUE
+            or float(best["p_true"]) >= SAFE_PICK_MIN_P_TRUE[best["market"]]
+        )
+    ):
+        safe_pick = best
+    else:
+        safe_pick = {
+            "market": "PAS GEÇ (Pazar Eşiği Altı)",
+            "odd": 1.00,
+            "p_true": 0.0,
+            "p_mkt": 0.0,
+            "p_dc": 0.0,
+            "fair_odd": 1.00,
+            "ev_pct": 0.0,
+            "kelly_pct": 0.0,
+            "uncertainty_sigma": round(base_sigma_p, 4),
+            "error_blocked": False,
+            "editor_votes": 0,
+            "quality": 0.0,
+        }
 
     # C) Saf Gol Pazarı Adayı (Kupon 2 Net Gol & KG Kuponu için)
     goal_markets = ("1.5 Üst", "2.5 Üst", "KG Var")
@@ -2652,6 +2687,7 @@ def quant_evaluate_match(
             "p2": round(cal_p2 * 100.0, 1),
         },
         "shin_z": shin_z,
+        "overround_1x2_pct": round(((1.0 / max(1.02, o1)) + (1.0 / max(1.02, ox)) + (1.0 / max(1.02, o2)) - 1.0) * 100.0, 2),
         "entropy_pct": round(entropy_norm * 100.0, 1),
         "conviction_pct": conviction_pct,
         "league_rho": round(rho, 4),
