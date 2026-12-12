@@ -2699,6 +2699,7 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "ml_used": bool(quant.get("ml_used")),
         "ml_stack_weights": quant.get("ml_stack_weights") or {},
         "shin_z": quant.get("shin_z", 0.0),
+        "overround_1x2_pct": quant.get("overround_1x2_pct", 0.0),
         "entropy_pct": quant.get("entropy_pct", 50.0),
         "conviction_pct": quant.get("conviction_pct", 50.0),
         "league_rho": quant.get("league_rho", -0.085),
@@ -3141,8 +3142,46 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             return True
         return False
 
-    # --- KUPON 1 (v32.0): SEÇİCİ ALTIN BANKO — KURAL 2 (Negatif EV Yasağı: ev_k1 >= 1.5) & KURAL 4 (safe_pick Önceliği) ---
-    SAFE_PRIORITY_MARKETS = ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt", "KG Var")
+    # --- KUPON 1 (v32.1): SEÇİCİ ALTIN BANKO — DİNAMİK MARJ TOLERANSI & PAZAR BAZLI SAFE_PICK EŞİĞİ ---
+    # 1) Bültendeki toplam kasa marjı (medyan 1X2 overround) ölçülür:
+    #    - Marj > %12 (ör. Nesine canlı bülteni): ev_k1 >= -4.5 ve p_true >= 72.0
+    #    - Marj <= %12 (düşük marjlı global bülten): ev_k1 >= +1.5 ve p_true >= 62.0
+    # 2) Pazar Bazlı Olasılık Eşiği (safe_pick):
+    #    - ÇŞ 1X ve 3.5 Alt için minimum p_true >= 74.0
+    #    - 1.5 Üst ve ÇŞ X2 için minimum p_true >= 64.0
+    _ov_samples = []
+    for _m_ov in all_matches:
+        _qs_ov = ((_m_ov.get("analysis") or {}).get("intelligence") or {}).get("quant_summary") or {}
+        _ov_v = _qs_ov.get("overround_1x2_pct")
+        if _ov_v is not None and float(_ov_v) > 0.0:
+            _ov_samples.append(float(_ov_v))
+        else:
+            _rt_ov = _m_ov.get("rates") or {}
+            _r1, _rx, _r2 = float(_rt_ov.get("1") or 0), float(_rt_ov.get("X") or 0), float(_rt_ov.get("2") or 0)
+            if _r1 > 1.02 and _rx > 1.02 and _r2 > 1.02:
+                _ov_samples.append(((1.0 / _r1) + (1.0 / _rx) + (1.0 / _r2) - 1.0) * 100.0)
+    if _ov_samples:
+        _ov_samples.sort()
+        bulletin_overround_pct = round(_ov_samples[len(_ov_samples) // 2], 2)
+    else:
+        bulletin_overround_pct = 0.0
+
+    high_margin_bulletin = bulletin_overround_pct > 12.0
+    k1_min_ev = -4.5 if high_margin_bulletin else 1.5
+    k1_min_p_true = 72.0 if high_margin_bulletin else 62.0
+
+    SAFE_PICK_MIN_P_TRUE = {
+        "ÇŞ 1X": 74.0,
+        "3.5 Alt": 74.0,
+        "1.5 Üst": 64.0,
+        "ÇŞ X2": 64.0,
+        "KG Var": 62.0,
+    }
+    SAFE_PRIORITY_MARKETS = tuple(SAFE_PICK_MIN_P_TRUE.keys())
+
+    def _safe_market_min_p(mkt_name: str, base_floor: float = 62.0) -> float:
+        return max(float(base_floor), float(SAFE_PICK_MIN_P_TRUE.get(str(mkt_name or ""), base_floor)))
+
     banko_pool = []
     for m in qualified:
         if (m["analysis"].get("telegram_intel") or {}).get("has_squad_news_shock"):
@@ -3151,9 +3190,13 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             continue
         qs = (m["analysis"].get("intelligence") or {}).get("quant_summary") or {}
         cands_k1 = []
-        # Önce safe_pick (en yüksek olasılıklı güvenli pazar: ÇŞ, 1.5 Üst, 3.5 Alt, KG Var)
+        # Önce safe_pick (pazar bazlı eşiği geçmiş en yüksek olasılıklı güvenli pazar)
         sp_k1 = qs.get("safe_pick")
-        if isinstance(sp_k1, dict) and not str(sp_k1.get("market") or "").startswith("PAS GEÇ"):
+        if (
+            isinstance(sp_k1, dict)
+            and not str(sp_k1.get("market") or "").startswith("PAS GEÇ")
+            and float(sp_k1.get("p_true") or 0) >= _safe_market_min_p(sp_k1.get("market"), k1_min_p_true)
+        ):
             cands_k1.append(sp_k1)
         for c_alt in (qs.get("all_candidates") or []):
             if isinstance(c_alt, dict) and c_alt.get("market") in SAFE_PRIORITY_MARKETS and c_alt not in cands_k1:
@@ -3177,8 +3220,9 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 or _is_weather_bad_for_pick(m, cand)
             ):
                 continue
-            # KURAL 2: Beklenen değeri (EV) < +1.5% olan veya P_true < %62 olan HİÇBİR maç Altın Banko havuzuna giremez!
-            if 1.16 <= od_k1 <= 2.10 and pt_k1 >= 62.0 and ev_k1 >= 1.5:
+            req_p_k1 = _safe_market_min_p(mkt_k1, k1_min_p_true)
+            # v32.1 Dinamik Marj Toleransı + Pazar Bazlı Olasılık Eşiği:
+            if 1.12 <= od_k1 <= 2.10 and pt_k1 >= req_p_k1 and ev_k1 >= k1_min_ev:
                 chosen_k1 = cand
                 break
         if chosen_k1 is not None:
@@ -3196,16 +3240,21 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         reverse=True,
     )
 
-    c1_legs = _build_clean_coupon(banko_pool, min_legs=2, max_legs=2, min_target_odd=1.45, max_target_odd=3.40, global_used=global_used_codes)
+    c1_legs = _build_clean_coupon(banko_pool, min_legs=2, max_legs=2, min_target_odd=1.40, max_target_odd=3.40, global_used=global_used_codes)
     if len(c1_legs) >= 2:
+        _k1_mode_lbl = (
+            f"Marj-Düzeltmeli EV ≥ -%4.5 • P ≥ %72 [Bülten Marjı %{bulletin_overround_pct:.1f}]"
+            if high_margin_bulletin
+            else f"Sıfır Negatif EV ≥ +%1.5 • P ≥ %62 [Bülten Marjı %{bulletin_overround_pct:.1f}]"
+        )
         planned_coupons.append((
             1,
-            "🥇 KUPON 1: SEÇİCİ ALTIN BANKO (2 MAÇ • +EV & SAFE PICK)",
-            f"{len(c1_legs)} Maç Tekli Güvenli Banko (P_true ≥ %62 • EV ≥ +%1.5 • Sıfır Negatif EV)",
+            "🥇 KUPON 1: SEÇİCİ ALTIN BANKO (2 MAÇ • MARJ-DÜZELTMELİ SAFE PICK)",
+            f"{len(c1_legs)} Maç Tekli Güvenli Banko ({_k1_mode_lbl})",
             c1_legs,
         ))
 
-    # --- KUPON 2 (v32.0): SAFE_PICK + RESMİ EDİTÖR KONSENSÜSÜ (Fallback: Güvenli Gol & Safe Pick) ---
+    # --- KUPON 2 (v32.1): SAFE_PICK (PAZAR BAZLI EŞİKLİ) + RESMİ EDİTÖR KONSENSÜSÜ ---
     editor_pool = []
     for m in qualified:
         ed_c = m.get("editor_consensus") or m["analysis"].get("editor_consensus") or {}
@@ -3216,7 +3265,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         qs = (m["analysis"].get("intelligence") or {}).get("quant_summary") or {}
         # KURAL 4: safe_pick önceliklendirilir
         cands_check = []
-        if isinstance(qs.get("safe_pick"), dict):
+        if isinstance(qs.get("safe_pick"), dict) and not str(qs["safe_pick"].get("market") or "").startswith("PAS GEÇ"):
             cands_check.append(qs["safe_pick"])
         for pk_k in ("goal_pick", "value_pick"):
             if isinstance(qs.get(pk_k), dict) and qs[pk_k] not in cands_check:
@@ -3226,10 +3275,11 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 cands_check.append(c_a)
         matched_pk = None
         for cand_p in cands_check:
+            req_p_ed = _safe_market_min_p(cand_p.get("market"), 62.0)
             if (
                 cand_p.get("market") == top_mkt
                 and not cand_p.get("error_blocked")
-                and float(cand_p.get("p_true") or 0) >= 62.0
+                and float(cand_p.get("p_true") or 0) >= req_p_ed
                 and float(cand_p.get("ev_pct") or -99.0) >= 0.0
                 and not _is_empirical_trap(cand_p)
                 and not _is_weather_bad_for_pick(m, cand_p)
@@ -3248,25 +3298,27 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         planned_coupons.append((
             2,
             "🏛️ KUPON 2: SAFE PICK + RESMİ EDİTÖR KONSENSÜSÜ",
-            f"{len(c2_legs)} Maç Safe Pick + Editör Mutabakatı (P ≥ %62 • EV ≥ 0)",
+            f"{len(c2_legs)} Maç Pazar-Eşikli Safe Pick + Editör Mutabakatı (ÇŞ1X/3.5A ≥ %74 • 1.5Ü/ÇŞX2 ≥ %64 • EV ≥ 0)",
             c2_legs,
         ))
     else:
         safe_goal_pool = []
         for m in qualified:
             qs = (m["analysis"].get("intelligence") or {}).get("quant_summary") or {}
-            # KURAL 4: Önce safe_pick (ÇŞ 1X/X2, 1.5 Üst, 3.5 Alt, KG Var), sonra goal_pick
+            # KURAL 4: Önce safe_pick (ÇŞ 1X/3.5A >= %74; 1.5Ü/ÇŞ X2 >= %64; KG Var >= %62), sonra goal_pick
             cand_list_2 = []
-            if isinstance(qs.get("safe_pick"), dict):
+            if isinstance(qs.get("safe_pick"), dict) and not str(qs["safe_pick"].get("market") or "").startswith("PAS GEÇ"):
                 cand_list_2.append(qs["safe_pick"])
             if isinstance(qs.get("goal_pick"), dict) and qs["goal_pick"] not in cand_list_2:
                 cand_list_2.append(qs["goal_pick"])
             for gp in cand_list_2:
+                gp_mkt = str((gp or {}).get("market") or "")
+                req_p_2 = _safe_market_min_p(gp_mkt, 62.0)
                 if (
                     gp
-                    and not str(gp.get("market") or "").startswith("PAS GEÇ")
-                    and gp.get("market") in ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt", "KG Var", "2.5 Üst", "2.5 Alt")
-                    and float(gp.get("p_true") or 0) >= 62.0
+                    and not gp_mkt.startswith("PAS GEÇ")
+                    and gp_mkt in ("ÇŞ 1X", "ÇŞ X2", "1.5 Üst", "3.5 Alt", "KG Var", "2.5 Üst", "2.5 Alt")
+                    and float(gp.get("p_true") or 0) >= req_p_2
                     and float(gp.get("ev_pct") or -99.0) >= 0.0
                     and not gp.get("error_blocked")
                     and not _is_empirical_trap(gp)
@@ -3286,7 +3338,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             planned_coupons.append((
                 2,
                 "🛡️ KUPON 2: SAFE PICK & NET GOL KUPONU (ÇŞ / 1.5Ü / 3.5A / KG)",
-                f"{len(c2_legs)} Maç Yüksek Olasılıklı Safe Pick (P ≥ %62 • EV ≥ 0 • Hava Kalkanlı)",
+                f"{len(c2_legs)} Maç Pazar-Eşikli Safe Pick (ÇŞ1X/3.5A ≥ %74 • 1.5Ü/ÇŞX2 ≥ %64 • EV ≥ 0)",
                 c2_legs,
             ))
 
@@ -3708,9 +3760,10 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             pass
 
     scope_txt = {"TODAY": "Sadece Bugün", "24H": "Önümüzdeki 24 Saat", "ALL": "Tüm Bülten"}.get(scope, "Tüm Bülten")
+    margin_tag = f"Marj %{bulletin_overround_pct:.1f} → Banko EV≥{k1_min_ev:+.1f}% & P≥%{k1_min_p_true:.0f}"
     shield_note = (
-        f"🛡️ Kalite Kalkanı [{scope_txt}]: Kapsamdaki {len(all_matches)} maçtan {rejected_count} alt lig/kupa/rezerv/düşük güvenli maç elendi; "
-        f"%80+ güven barajını geçen {len(qualified)} elit maçtan {len(coupons_out)} sade net kupon oluşturuldu."
+        f"🛡️ Kalite Kalkanı [{scope_txt} | {margin_tag}]: Kapsamdaki {len(all_matches)} maçtan {rejected_count} alt lig/kupa/rezerv/düşük güvenli maç elendi; "
+        f"barajı geçen {len(qualified)} elit maçtan {len(coupons_out)} sade net kupon oluşturuldu."
     )
     md_text = format_coupons_text(coupons_out, shield_note=shield_note)
     obs_path = export_obsidian_report("Gunun_Elit_Quant_Kuponlari", md_text)
@@ -3719,6 +3772,11 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         "version": REEF_VERSION,
         "source": bulten["source"],
         "date_scope": scope,
+        "bulletin_overround_pct": bulletin_overround_pct,
+        "high_margin_mode": high_margin_bulletin,
+        "k1_ev_floor": k1_min_ev,
+        "k1_p_true_floor": k1_min_p_true,
+        "safe_pick_thresholds": SAFE_PICK_MIN_P_TRUE,
         "total_bulletin_count": bulten.get("total_bulletin_count", len(all_matches)),
         "scoped_match_count": len(all_matches),
         "analyzed_pool_count": len(qualified),
