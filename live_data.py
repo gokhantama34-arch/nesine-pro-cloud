@@ -159,40 +159,51 @@ def _cache_set(key, val):
 
 
 def http_get_text(url, timeout=10, extra_headers=None):
-    """Önce hızlı urllib, gerekirse Windows yerleşik curl.exe ile sıkıştırılmış canlı yanıt çeker."""
+    """Önce doğrudan hızlı urllib (proxy-bağışıklı), gerekirse sistem proxy ve curl.exe --noproxy * dener."""
     hdrs = {
         "User-Agent": UA_BROWSER,
         "Accept": "application/json,text/html,*/*",
         "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept-Encoding": "gzip",
     }
     if extra_headers and isinstance(extra_headers, dict):
         hdrs.update(extra_headers)
-    try:
-        req = urllib.request.Request(url, headers=hdrs)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            if len(raw) > 2 and raw[:2] == b"\x1f\x8b":
-                import gzip
-                raw = gzip.decompress(raw)
-            return raw.decode("utf-8", errors="replace")
-    except Exception:
-        pass
+    for bypass_proxy in (True, False):
+        try:
+            req = urllib.request.Request(url, headers=hdrs)
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                if bypass_proxy
+                else urllib.request.build_opener()
+            )
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if len(raw) > 2 and raw[:2] == b"\x1f\x8b":
+                    import gzip
+                    raw = gzip.decompress(raw)
+                return raw.decode("utf-8", errors="replace")
+        except Exception:
+            pass
 
-    try:
-        cmd = ["curl.exe", "-s", "-L", "--compressed", "--max-time", str(timeout), "-A", UA_BROWSER]
-        if extra_headers and isinstance(extra_headers, dict):
-            for hk, hv in extra_headers.items():
-                cmd.extend(["-H", f"{hk}: {hv}"])
-        cmd.append(url)
-        p = subprocess.run(
-            cmd,
-            capture_output=True,
-            timeout=timeout + 3
-        )
-        if p.returncode == 0 and p.stdout:
-            return p.stdout.decode("utf-8", errors="replace")
-    except Exception:
-        pass
+    for bypass_proxy in (True, False):
+        try:
+            cmd = ["curl.exe"]
+            if bypass_proxy:
+                cmd.extend(["--noproxy", "*"])
+            cmd.extend(["-s", "-L", "--compressed", "--max-time", str(timeout), "-A", UA_BROWSER])
+            if extra_headers and isinstance(extra_headers, dict):
+                for hk, hv in extra_headers.items():
+                    cmd.extend(["-H", f"{hk}: {hv}"])
+            cmd.append(url)
+            p = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=timeout + 3
+            )
+            if p.returncode == 0 and p.stdout:
+                return p.stdout.decode("utf-8", errors="replace")
+        except Exception:
+            pass
     return ""
 
 
