@@ -16,7 +16,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from database import (
     get_conn, recalc_stats, export_obsidian_report,
-    DEFAULT_ELITE_LEAGUES, REEF_VERSION
+    DEFAULT_ELITE_LEAGUES, REEF_VERSION, DB_PATH
 )
 from live_data import (
     get_live_match_context, fetch_sportradar_match_bundle,
@@ -121,9 +121,72 @@ _BULLETIN_CACHE = {
     "timestamp": 0.0,
     "raw_matches": []
 }
+_BULLETIN_FETCH_LOCK = threading.Lock()
 _LAST_AUTO_CAPTURE_TS = 0.0
 _AUTO_CYCLE_LOCK = threading.Lock()
 PLAYBOOK04_DISCLAIMER = "Sonuçlar istatistiksel simülasyondur, tahmin veya garanti değildir."
+
+
+def _real_bulletin_disk_cache_path():
+    try:
+        base_dir = os.path.dirname(os.path.abspath(DB_PATH))
+        return os.path.join(base_dir, "nesine_last_real_bulletin.json")
+    except Exception:
+        return os.path.join(tempfile.gettempdir(), "nesine_last_real_bulletin.json")
+
+
+def _is_verified_real_nesine_match(m):
+    """Gerçek Nesine/Sportradar maçı doğrulaması (uydurma 3 haneli demo maçları kesin reddeder)."""
+    if not isinstance(m, dict):
+        return False
+    brid = str(m.get("brid") or "").strip()
+    code = str(m.get("code") or "").strip()
+    if brid.isdigit() and len(brid) >= 5:
+        return True
+    if code.isdigit() and len(code) >= 5:
+        return True
+    return False
+
+
+def _save_real_bulletin_disk_cache(raw_matches, saved_ts):
+    if not raw_matches:
+        return
+    path = _real_bulletin_disk_cache_path()
+    tmp_p = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        payload = {"saved_ts": float(saved_ts), "matches": raw_matches}
+        with open(tmp_p, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp_p, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_p):
+                os.remove(tmp_p)
+        except Exception:
+            pass
+
+
+def _load_real_bulletin_disk_cache(max_age_sec=21600.0):
+    """Son 6 saat içinde kaydedilmiş gerçek Nesine bültenini (sadece bugün ve sonrası) okur."""
+    path = _real_bulletin_disk_cache_path()
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
+        saved_ts = float(data.get("saved_ts") or 0.0)
+        if (time.time() - saved_ts) > float(max_age_sec):
+            return []
+        today_iso = datetime.date.today().isoformat()
+        raw_list = data.get("matches") or []
+        valid = [
+            m for m in raw_list
+            if _is_verified_real_nesine_match(m)
+            and str(m.get("match_date") or today_iso)[:10] >= today_iso
+        ]
+        return valid
+    except Exception:
+        return []
 
 
 def _normalize_nesine_date_iso(raw_date, esd=None):
@@ -212,38 +275,64 @@ def get_active_veto_teams():
 
 
 def fetch_json(url, use_curl_first=False):
-    if use_curl_first:
-        tmp_path = os.path.join(tempfile.gettempdir(), "nesine_live_bulten_cache.json")
-        try:
-            subprocess.run(
-                ["curl.exe", "-s", "-L", "--compressed", "--max-time", "25", "-A", "Mozilla/5.0", url, "-o", tmp_path],
-                check=True
-            )
-            if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1000:
-                with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
-                    return json.load(f)
-        except Exception:
-            pass
+    """
+    v30.2 Thread-safe ve Proxy-bağışıklı canlı JSON çekici:
+    - Ortak geçici dosya kullanmaz (eşzamanlı thread çakışması sıfır).
+    - Önce doğrudan bağlantı (`urllib ProxyHandler({})` / `curl --noproxy *`) dener;
+      böylece eski/bozuk yerel proxy veya MITM SSL hatası nedeniyle Nesine API hiç düşmez.
+    """
+    hdrs = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Encoding': 'gzip',
+    }
 
-    req = urllib.request.Request(
-        url,
-        headers={'User-Agent': 'Mozilla/5.0', 'Accept-Encoding': 'gzip'}
+    def _try_urllib(bypass_proxy=True):
+        req = urllib.request.Request(url, headers=hdrs)
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if bypass_proxy
+            else urllib.request.build_opener()
+        )
+        with opener.open(req, timeout=20) as r:
+            chunks = []
+            while True:
+                ch = r.read(131072)
+                if not ch:
+                    break
+                chunks.append(ch)
+            raw = b"".join(chunks)
+            if len(raw) > 2 and raw[:2] == b'\x1f\x8b':
+                raw = gzip.decompress(raw)
+            if len(raw) < 2:
+                return None
+            return json.loads(raw.decode('utf-8', errors='ignore'))
+
+    def _try_curl(bypass_proxy=True):
+        cmd = ["curl.exe"]
+        if bypass_proxy:
+            cmd.extend(["--noproxy", "*"])
+        cmd.extend(["-sS", "-L", "--compressed", "--max-time", "22", "-A", hdrs['User-Agent'], url])
+        p = subprocess.run(cmd, capture_output=True, timeout=25)
+        if p.returncode == 0 and p.stdout and len(p.stdout) > 10:
+            raw = p.stdout
+            if len(raw) > 2 and raw[:2] == b'\x1f\x8b':
+                raw = gzip.decompress(raw)
+            return json.loads(raw.decode('utf-8', errors='ignore'))
+        return None
+
+    attempts = (
+        [("curl", True), ("urllib", True), ("urllib", False), ("curl", False)]
+        if use_curl_first
+        else [("urllib", True), ("urllib", False), ("curl", True)]
     )
-    for _ in range(2):
+    for kind, bypass in attempts:
         try:
-            with urllib.request.urlopen(req, timeout=18) as r:
-                chunks = []
-                while True:
-                    ch = r.read(131072)
-                    if not ch:
-                        break
-                    chunks.append(ch)
-                raw = b"".join(chunks)
-                if len(raw) > 2 and raw[:2] == b'\x1f\x8b':
-                    raw = gzip.decompress(raw)
-                return json.loads(raw.decode('utf-8', errors='ignore'))
+            data = _try_curl(bypass) if kind == "curl" else _try_urllib(bypass)
+            if data is not None:
+                return data
         except Exception:
-            time.sleep(0.5)
+            time.sleep(0.25)
     return None
 
 
@@ -594,28 +683,12 @@ def parse_nodes(node, lg="", out=None):
 
 
 def get_fallback_bulletin():
-    """Canlı API bakımda veya gece bülteni sığ olduğunda devreye giren zengin referans bülten."""
-    return [
-        {"code": "101", "league": "Premier League", "home": "Arsenal", "away": "Hull City", "time": "18:00", "mc": 124, "rates": {"1": 1.52, "X": 4.10, "2": 5.60, "Alt": 1.95, "Üst": 1.75, "KG Var": 1.90}},
-        {"code": "102", "league": "Bundesliga", "home": "Borussia Dortmund", "away": "SV Elversberg", "time": "17:30", "mc": 118, "rates": {"1": 1.58, "X": 4.00, "2": 4.80, "Alt": 2.05, "Üst": 1.68, "KG Var": 1.72}},
-        {"code": "103", "league": "La Liga", "home": "Espanyol", "away": "Deportivo La Coruña", "time": "18:30", "mc": 110, "rates": {"1": 1.72, "X": 3.50, "2": 4.30, "Alt": 1.68, "Üst": 2.05, "KG Var": 1.95}},
-        {"code": "104", "league": "Championship", "home": "Queens Park Rangers", "away": "Lincoln City", "time": "18:00", "mc": 96, "rates": {"1": 1.68, "X": 3.60, "2": 4.40, "Alt": 1.75, "Üst": 1.95, "KG Var": 1.88}},
-        {"code": "105", "league": "Süper Lig", "home": "Eyüpspor", "away": "Kocaelispor", "time": "13:30", "mc": 105, "rates": {"1": 3.40, "X": 3.30, "2": 1.88, "Alt": 1.78, "Üst": 1.92, "KG Var": 1.82}},
-        {"code": "106", "league": "La Liga", "home": "Valencia", "away": "Real Madrid", "time": "23:00", "mc": 135, "rates": {"1": 4.80, "X": 3.85, "2": 1.58, "Alt": 1.98, "Üst": 1.74, "KG Var": 1.78}},
-        {"code": "107", "league": "Premier League", "home": "Nottingham Forest", "away": "Manchester City", "time": "20:30", "mc": 132, "rates": {"1": 5.20, "X": 4.10, "2": 1.50, "Alt": 2.15, "Üst": 1.62, "KG Var": 1.75}},
-        {"code": "108", "league": "Championship", "home": "Preston North End", "away": "Southampton", "time": "18:00", "mc": 98, "rates": {"1": 3.90, "X": 3.55, "2": 1.76, "Alt": 1.90, "Üst": 1.80, "KG Var": 1.76}},
-        {"code": "109", "league": "Süper Lig", "home": "Galatasaray", "away": "Amed SK", "time": "19:00", "mc": 128, "rates": {"1": 1.32, "X": 4.80, "2": 7.20, "Alt": 2.35, "Üst": 1.52, "KG Var": 1.85}},
-        {"code": "110", "league": "Bundesliga", "home": "RB Leipzig", "away": "FC Augsburg", "time": "17:30", "mc": 120, "rates": {"1": 1.38, "X": 4.50, "2": 6.40, "Alt": 2.30, "Üst": 1.55, "KG Var": 1.75}},
-        {"code": "111", "league": "Serie A", "home": "AS Roma", "away": "US Sassuolo", "time": "22:45", "mc": 122, "rates": {"1": 1.44, "X": 4.20, "2": 5.80, "Alt": 2.10, "Üst": 1.65, "KG Var": 1.80}},
-        {"code": "112", "league": "Süper Lig", "home": "Göztepe", "away": "Başakşehir FK", "time": "19:00", "mc": 115, "rates": {"1": 2.25, "X": 3.25, "2": 2.85, "Alt": 1.95, "Üst": 1.76, "KG Var": 1.68}},
-        {"code": "113", "league": "Süper Lig", "home": "Samsunspor", "away": "Tümosan Konyaspor", "time": "16:00", "mc": 108, "rates": {"1": 2.35, "X": 3.05, "2": 2.65, "Alt": 1.58, "Üst": 2.20, "KG Var": 1.95}},
-        {"code": "114", "league": "2. Bundesliga", "home": "Holstein Kiel", "away": "Arminia Bielefeld", "time": "15:00", "mc": 95, "rates": {"1": 2.40, "X": 3.10, "2": 2.60, "Alt": 1.62, "Üst": 2.12, "KG Var": 1.88}},
-        {"code": "115", "league": "Serie A", "home": "Parma", "away": "Bologna", "time": "20:00", "mc": 118, "rates": {"1": 2.60, "X": 3.00, "2": 2.50, "Alt": 1.55, "Üst": 2.25, "KG Var": 1.98}},
-        {"code": "116", "league": "La Liga", "home": "CA Osasuna", "away": "Athletic Bilbao", "time": "20:30", "mc": 116, "rates": {"1": 2.70, "X": 2.95, "2": 2.45, "Alt": 1.52, "Üst": 2.30, "KG Var": 2.05}},
-        {"code": "117", "league": "Ligue 1", "home": "Paris Saint-Germain", "away": "ESTAC Troyes", "time": "23:05", "mc": 130, "rates": {"1": 1.18, "X": 6.20, "2": 11.00, "Alt": 2.65, "Üst": 1.40, "KG Var": 2.10}},
-        {"code": "118", "league": "Eerste Divisie", "home": "FC Volendam", "away": "De Graafschap", "time": "21:00", "mc": 88, "rates": {"1": 1.85, "X": 3.60, "2": 3.40, "Alt": 2.35, "Üst": 1.50, "KG Var": 1.48}},
-        {"code": "119", "league": "Serie A", "home": "Juventus", "away": "Genoa", "time": "20:45", "mc": 120, "rates": {"1": 1.55, "X": 3.70, "2": 5.40, "Alt": 1.72, "Üst": 1.98, "KG Var": 2.05}}
-    ]
+    """
+    v30.2 ZERO-FAKE KALKANI:
+    Sahte/statik referans maçlar KALICI OLARAK KALDIRILDI.
+    Uygulama hiçbir koşulda gerçek olmayan maç üretmez veya önermez.
+    """
+    return []
 
 
 def find_brid_for_teams(home_name, away_name):
@@ -1398,18 +1471,34 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
     if not force_refresh and _BULLETIN_CACHE["raw_matches"] and (now_ts - _BULLETIN_CACHE["timestamp"] < 90):
         raw_matches = _BULLETIN_CACHE["raw_matches"]
     else:
-        raw_matches = []
-        d = fetch_json("https://bulten.nesine.com/api/bulten/getprebultenfull", use_curl_first=True)
-        if d:
-            parsed = parse_nodes(d)
-            if parsed:
-                raw_matches = parsed
-                _BULLETIN_CACHE["raw_matches"] = raw_matches
-                _BULLETIN_CACHE["timestamp"] = now_ts
+        with _BULLETIN_FETCH_LOCK:
+            now_lock_ts = time.time()
+            if not force_refresh and _BULLETIN_CACHE["raw_matches"] and (now_lock_ts - _BULLETIN_CACHE["timestamp"] < 90):
+                raw_matches = _BULLETIN_CACHE["raw_matches"]
+            else:
+                raw_matches = []
+                d = fetch_json("https://bulten.nesine.com/api/bulten/getprebultenfull", use_curl_first=True)
+                if d:
+                    parsed = [m for m in parse_nodes(d) if _is_verified_real_nesine_match(m)]
+                    if parsed:
+                        raw_matches = parsed
+                        _BULLETIN_CACHE["raw_matches"] = raw_matches
+                        _BULLETIN_CACHE["timestamp"] = time.time()
+                        _save_real_bulletin_disk_cache(raw_matches, _BULLETIN_CACHE["timestamp"])
 
     if not raw_matches:
-        source = "REFERENCE_BULLETIN"
-        raw_matches = get_fallback_bulletin()
+        disk_real = _load_real_bulletin_disk_cache(max_age_sec=21600.0)
+        if disk_real:
+            source = "NESINE_SON_GERCEK_ONBELLEK"
+            raw_matches = disk_real
+        else:
+            return {
+                "source": "NESINE_ERISIM_YOK",
+                "total_bulletin_count": 0,
+                "count": 0,
+                "matches": [],
+                "error": "Nesine canlı bültenine şu an erişilemedi. Sahte/uydurma maç üretilmez; lütfen birkaç saniye sonra tekrar deneyin."
+            }
 
     # Sadece gerçek Elit / Majör profesyonel karşılaşmaların Sportradar canlı form/seri verisini paralel önbelleğe çek
     top_candidates = sorted(
@@ -1497,8 +1586,8 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
         reverse=True
     )
 
-    # Tam bülten (include_veto=True, elite_only=False) ise analiz önbelleğine kaydet
-    if include_veto and not elite_only and out:
+    # Tam bülten (include_veto=True, elite_only=False) ise yalnızca GERÇEK Nesine kaynağını önbelleğe kaydet
+    if include_veto and not elite_only and out and source in ("NESINE_CANLI_BULTEN_TAMAMI", "NESINE_SON_GERCEK_ONBELLEK"):
         _BULLETIN_CACHE["analyzed_all"] = out
         _BULLETIN_CACHE["analyzed_ts"] = time.time()
         _BULLETIN_CACHE["source"] = source
@@ -2826,7 +2915,24 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
     now_dt = datetime.datetime.now()
 
     bulten = fetch_nesine_bulletin(include_veto=False, elite_only=False)
-    all_matches_raw = bulten["matches"]
+    if bulten.get("source") not in ("NESINE_CANLI_BULTEN_TAMAMI", "NESINE_SON_GERCEK_ONBELLEK") or not bulten.get("matches"):
+        err_msg = bulten.get("error") or "Nesine canlı bültenine erişilemedi. Sahte maç önerilmez."
+        return {
+            "version": REEF_VERSION,
+            "source": bulten.get("source") or "NESINE_ERISIM_YOK",
+            "date_scope": scope,
+            "total_bulletin_count": 0,
+            "scoped_match_count": 0,
+            "analyzed_pool_count": 0,
+            "rejected_quarantine_count": 0,
+            "quality_shield_note": f"⚠️ {err_msg}",
+            "correlation_report": {},
+            "coupons": [],
+            "formatted_text": f"⚠️ {err_msg}",
+            "obsidian_path": "",
+            "error": err_msg,
+        }
+    all_matches_raw = [m for m in bulten["matches"] if _is_verified_real_nesine_match(m)]
     all_matches = [m for m in all_matches_raw if _match_in_date_scope(m, scope, now_dt)]
 
     # 0) v22.0 Kupon Finalistleri için Paralel Canlı İstihbarat (Hakem, Open-Meteo Hava, Puan Motivasyonu, Google News RSS)
@@ -3592,7 +3698,7 @@ def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=Fa
         if hit and (now_ts - hit[0]) < 240.0:
             return hit[1]
     res = _generate_top10_draw_coupon_impl(date_scope=date_scope, elite_only=elite_only, save_to_db=save_to_db, top_n=top_n)
-    if res.get("ok") and not save_to_db:
+    if res.get("ok") and res.get("matches") and res.get("source") in ("NESINE_CANLI_BULTEN_TAMAMI", "NESINE_SON_GERCEK_ONBELLEK") and not save_to_db:
         _DRAW_TOP10_CACHE[key] = (now_ts, res)
     return res
 
@@ -3612,7 +3718,21 @@ def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=False, save_to
     top_k = max(3, min(15, int(top_n or 10)))
 
     bulten = fetch_nesine_bulletin(include_veto=True, elite_only=False)
-    all_raw = bulten.get("matches") or []
+    bul_source = str(bulten.get("source") or "")
+    all_raw = [m for m in (bulten.get("matches") or []) if _is_verified_real_nesine_match(m)]
+    if bul_source not in ("NESINE_CANLI_BULTEN_TAMAMI", "NESINE_SON_GERCEK_ONBELLEK") or not all_raw:
+        err_msg = bulten.get("error") or "Nesine canlı bültenine şu an erişilemedi. Gerçek olmayan maç önerilmez."
+        return {
+            "ok": False,
+            "version": REEF_VERSION,
+            "source": bul_source or "NESINE_ERISIM_YOK",
+            "date_scope": scope,
+            "requested_scope": scope,
+            "error": err_msg,
+            "matches": [],
+            "presets": {},
+            "formatted_text": f"⚠️ {err_msg}",
+        }
     sim_map = _BULLETIN_CACHE.get("sim_map") or {}
     requested_scope = scope
 
@@ -3638,8 +3758,8 @@ def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=False, save_to
                 continue
             if o1 <= 1.02 or ox <= 1.05 or o2 <= 1.02 or u25 <= 1.22 or o25 <= 1.10:
                 continue
-            # Ağır favori + yüksek tempo ve dengesiz + 2.5 Üst tuzakları (3Y %18–21 X) düz MS X'e alınmaz
-            if min(o1, o2) < 1.55 and u25 > 1.65:
+            # Ağır favori (1.70 altı) ve dengesiz + 2.5 Üst tuzakları (3Y %18-21 X) düz MS X kuponuna KESİNLİKLE alınmaz
+            if min(o1, o2) < 1.70:
                 continue
             if abs(o1 - o2) > 1.60 and u25 > 1.92:
                 continue
@@ -3848,6 +3968,7 @@ def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=False, save_to
     return {
         "ok": True,
         "version": REEF_VERSION,
+        "source": bul_source,
         "date_scope": scope,
         "requested_scope": requested_scope,
         "scope_note": scope_note,
