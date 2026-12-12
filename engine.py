@@ -62,6 +62,7 @@ from quant_engine import (
     solve_implied_lambdas,
     evaluate_draw_and_htft_radar,
     compute_draw_quantum_score,
+    poisson_binomial_at_least,
 )
 try:
     from telegram_intel import (
@@ -3576,7 +3577,27 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
     }
 
 
-def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=False, top_n=10):
+_DRAW_TOP10_CACHE = {}
+
+
+def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=False, top_n=10, use_cache=True):
+    """
+    v30.1 Önbellekli giriş noktası: Aynı kapsam/filtre için 4 dakika içinde yapılan tekrar istekler
+    anında döner (telefonda 30+ sn bekleme ve bağlantı kopması önlenir).
+    """
+    key = (str(date_scope or "ALL").upper(), bool(elite_only), int(top_n or 10))
+    now_ts = time.time()
+    if use_cache and not save_to_db:
+        hit = _DRAW_TOP10_CACHE.get(key)
+        if hit and (now_ts - hit[0]) < 240.0:
+            return hit[1]
+    res = _generate_top10_draw_coupon_impl(date_scope=date_scope, elite_only=elite_only, save_to_db=save_to_db, top_n=top_n)
+    if res.get("ok") and not save_to_db:
+        _DRAW_TOP10_CACHE[key] = (now_ts, res)
+    return res
+
+
+def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=False, save_to_db=False, top_n=10):
     """
     v30.0 Olasılık Sıralı 10 Maçlık Beraberlik (MS X) Kuponu Üreticisi:
     - 3Y (19.725 maç) Walk-Forward doğrulamalı `compute_draw_quantum_score` ile canlı bültendeki
@@ -3592,72 +3613,90 @@ def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=Fa
 
     bulten = fetch_nesine_bulletin(include_veto=True, elite_only=False)
     all_raw = bulten.get("matches") or []
-    scoped = [m for m in all_raw if _match_in_date_scope(m, scope, now_dt)]
-    if len(scoped) < top_k and scope != "ALL":
-        scoped = list(all_raw)
-        scope = "ALL"
-
     sim_map = _BULLETIN_CACHE.get("sim_map") or {}
+    requested_scope = scope
+
+    def _score_pool(match_list):
+        out = []
+        for m in match_list:
+            if elite_only and not m.get("is_elite"):
+                continue
+            an = m.get("analysis") or {}
+            odds = an.get("odds_summary") or {}
+            r_m = m.get("rates") or {}
+            try:
+                o1 = float(odds.get("o1") or m.get("odd_1") or r_m.get("1") or 0.0)
+                ox = float(odds.get("ox") or m.get("odd_x") or r_m.get("X") or 0.0)
+                o2 = float(odds.get("o2") or m.get("odd_2") or r_m.get("2") or 0.0)
+                raw_u25 = odds.get("u25") or m.get("odd_u25") or r_m.get("Alt")
+                raw_o25 = odds.get("o25") or m.get("odd_o25") or r_m.get("Üst")
+                if not raw_u25 or not raw_o25:
+                    continue
+                u25 = float(raw_u25)
+                o25 = float(raw_o25)
+            except Exception:
+                continue
+            if o1 <= 1.02 or ox <= 1.05 or o2 <= 1.02 or u25 <= 1.22 or o25 <= 1.10:
+                continue
+            # Ağır favori + yüksek tempo ve dengesiz + 2.5 Üst tuzakları (3Y %18–21 X) düz MS X'e alınmaz
+            if min(o1, o2) < 1.55 and u25 > 1.65:
+                continue
+            if abs(o1 - o2) > 1.60 and u25 > 1.92:
+                continue
+
+            lg = str(m.get("league") or "")
+            intel = an.get("intelligence") or {}
+            qs = intel.get("quant_summary") or {}
+            bsim = m.get("bulk_sim") or sim_map.get(str(m.get("code") or "")) or {}
+            learned = get_learned_insights_for_match(lg, str(m.get("home") or ""), str(m.get("away") or ""))
+            dq = compute_draw_quantum_score(
+                o1=o1, ox=ox, o2=o2, u25=u25, o25=o25,
+                league=lg,
+                is_elite=bool(m.get("is_elite")),
+                sim_probs=bsim or (qs.get("calibrated_1x2") or {}),
+                htft_probs=qs.get("htft_probs") or {},
+                rates=r_m,
+                league_profile=learned.get("league_profile"),
+                home_profile=learned.get("home_profile"),
+                away_profile=learned.get("away_profile"),
+                form_home_str=str(intel.get("home_form") or ""),
+                form_away_str=str(intel.get("away_form") or ""),
+                web_intel=(bsim.get("web_intel") or an.get("web_intel")),
+                tg_intel=(bsim.get("telegram_intel") or an.get("telegram_intel")),
+                editor_consensus=(an.get("editor_consensus") or m.get("editor_consensus")),
+                weather=an.get("weather"),
+                motivation=an.get("motivation"),
+                is_cup=is_cup_competition(lg),
+            )
+            # Kalite katmanı: 1 = güçlü aday (kalibre X >= %27.5), 0 = doldurma adayı
+            tier_q = 1 if (dq["p_draw_v30"] >= 27.5 and dq["ev_msx_pct"] >= -14.0) else 0
+            out.append((tier_q, dq["rank_score"], dq["p_draw_v30"], dq["ev_msx_pct"], m, dq))
+        return out
+
+    # Kapsamı aday sayısına göre otomatik genişlet (Bugün -> 24 Saat -> Tüm Bülten)
+    scope_chain = {"TODAY": ("TODAY", "24H", "ALL"), "24H": ("24H", "ALL"), "ALL": ("ALL",)}[scope]
     candidates = []
-    for m in scoped:
-        if elite_only and not m.get("is_elite"):
-            continue
-        an = m.get("analysis") or {}
-        odds = an.get("odds_summary") or {}
-        r_m = m.get("rates") or {}
-        o1 = float(odds.get("o1") or m.get("odd_1") or r_m.get("1") or 0.0)
-        ox = float(odds.get("ox") or m.get("odd_x") or r_m.get("X") or 0.0)
-        o2 = float(odds.get("o2") or m.get("odd_2") or r_m.get("2") or 0.0)
-        raw_u25 = odds.get("u25") or m.get("odd_u25") or r_m.get("Alt")
-        raw_o25 = odds.get("o25") or m.get("odd_o25") or r_m.get("Üst")
-        if not raw_u25 or not raw_o25:
-            continue
-        u25 = float(raw_u25)
-        o25 = float(raw_o25)
-        if o1 <= 1.02 or ox <= 1.05 or o2 <= 1.02 or u25 <= 1.22 or o25 <= 1.10:
-            continue
-        if min(o1, o2) < 1.55 and u25 > 1.65:
-            continue
-
-        lg = str(m.get("league") or "")
-        home = str(m.get("home") or "")
-        away = str(m.get("away") or "")
-        is_c = is_cup_competition(lg)
-        intel = an.get("intelligence") or {}
-        qs = intel.get("quant_summary") or {}
-        bsim = m.get("bulk_sim") or sim_map.get(str(m.get("code") or "")) or {}
-        learned = get_learned_insights_for_match(lg, home, away)
-
-        dq = compute_draw_quantum_score(
-            o1=o1, ox=ox, o2=o2, u25=u25, o25=o25,
-            league=lg,
-            is_elite=bool(m.get("is_elite")),
-            sim_probs=bsim or (qs.get("calibrated_1x2") or {}),
-            htft_probs=qs.get("htft_probs") or {},
-            rates=r_m,
-            league_profile=learned.get("league_profile"),
-            home_profile=learned.get("home_profile"),
-            away_profile=learned.get("away_profile"),
-            form_home_str=str(intel.get("home_form") or ""),
-            form_away_str=str(intel.get("away_form") or ""),
-            web_intel=(bsim.get("web_intel") or an.get("web_intel")),
-            tg_intel=(bsim.get("telegram_intel") or an.get("telegram_intel")),
-            editor_consensus=(an.get("editor_consensus") or m.get("editor_consensus")),
-            weather=an.get("weather"),
-            motivation=an.get("motivation"),
-            is_cup=is_c,
+    scoped = []
+    for sc_try in scope_chain:
+        scoped = [m for m in all_raw if _match_in_date_scope(m, sc_try, now_dt)] if sc_try != "ALL" else list(all_raw)
+        candidates = _score_pool(scoped)
+        scope = sc_try
+        if len([c for c in candidates if c[0] == 1]) >= top_k or len(candidates) >= top_k * 2:
+            break
+    scope_note = ""
+    if scope != requested_scope:
+        lbl = {"TODAY": "Bugün", "24H": "24 Saat", "ALL": "Tüm Bülten"}
+        scope_note = (
+            f"'{lbl.get(requested_scope, requested_scope)}' kapsamında yeterli beraberlik adayı yoktu; "
+            f"liste otomatik olarak '{lbl.get(scope, scope)}' kapsamına genişletildi."
         )
-        if (abs(o1 - o2) > 1.60 and u25 > 1.92) or dq["ev_msx_pct"] < -9.0:
-            continue
 
-        candidates.append((dq["rank_score"], dq["p_draw_v30"], dq["ev_msx_pct"], m, dq))
-
-    candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
 
     picked = []
     lg_counts = {}
     seen_codes = set()
-    for _, _, _, m, dq in candidates:
+    for _, _, _, _, m, dq in candidates:
         if len(picked) >= top_k:
             break
         code = str(m.get("code") or f"{m.get('home')}-{m.get('away')}")
@@ -3705,6 +3744,8 @@ def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=Fa
             "odd_x_u25": odd_x_u25,
             "odd_x_o25": odd_x_o25,
             "p_draw_v30": dq["p_draw_v30"],
+            "p_draw_raw": dq.get("p_draw_raw", dq["p_draw_v30"]),
+            "market_draw_pct": dq.get("market_draw_pct", 0.0),
             "sim_draw_pct": dq["sim_draw_pct"],
             "ev_msx_pct": dq["ev_msx_pct"],
             "rank_score": dq["rank_score"],
@@ -3727,17 +3768,29 @@ def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=Fa
 
     def _subset_summary(sub):
         if not sub:
-            return {"count": 0, "total_odds": 0.0, "avg_prob_pct": 0.0, "joint_prob_pct": 0.0}
+            return {"count": 0, "total_odds": 0.0, "avg_prob_pct": 0.0, "joint_prob_pct": 0.0, "system": []}
         tot_od = 1.0
         joint_p = 1.0
+        probs = []
         for x in sub:
             tot_od *= float(x["odd_x"])
-            joint_p *= (float(x["p_draw_v30"]) / 100.0)
+            pp = float(x["p_draw_v30"]) / 100.0
+            joint_p *= pp
+            probs.append(pp)
+        n_sub = len(sub)
+        sys_rows = []
+        for k_hit in range(n_sub, 1, -1):
+            sys_rows.append({
+                "min_hits": k_hit,
+                "prob_pct": round(poisson_binomial_at_least(probs, k_hit) * 100.0, 1),
+            })
         return {
-            "count": len(sub),
+            "count": n_sub,
             "total_odds": round(tot_od, 2),
-            "avg_prob_pct": round(sum(x["p_draw_v30"] for x in sub) / len(sub), 1),
+            "avg_prob_pct": round(sum(x["p_draw_v30"] for x in sub) / n_sub, 1),
             "joint_prob_pct": round(joint_p * 100.0, 2),
+            "expected_hits": round(sum(probs), 2),
+            "system": sys_rows,
         }
 
     presets = {
@@ -3746,12 +3799,24 @@ def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=Fa
         "top_5": _subset_summary(matches_out[:5]),
         "all_10": _subset_summary(matches_out),
     }
+    # 3Y walk-forward gerçek günlük sistem başarıları (250 gün, kalibrasyon referansı)
+    backtest_ref = {
+        "per_match_hit_top3_pct": 32.5,
+        "per_match_hit_top10_pct": 30.9,
+        "all_3_of_3_pct": 3.2,
+        "at_least_2_of_3_pct": 25.6,
+        "at_least_2_of_5_pct": 50.0,
+        "at_least_3_of_5_pct": 19.2,
+        "at_least_3_of_10_pct": 62.8,
+    }
 
     lines = [
-        f"⚖️ *NESİNE PRO v30.0 — TOP-{len(matches_out)} OLASILIK SIRALI BERABERLİK (MS X) KUPONU*",
-        "📊 3Y Walk-Forward Top-3: %34.80 İsabet (+%6.90 ROI) • Beraberliklerin %73'ü 2.5 Alt",
+        f"⚖️ *NESİNE PRO v30.1 — TOP-{len(matches_out)} OLASILIK SIRALI BERABERLİK (MS X) KUPONU*",
+        "📊 Kalibre olasılıklar (3Y 19.725 maç) • Maç başı gerçek isabet Top-3: %32.5 • Beraberliklerin %73'ü 2.5 Alt",
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
     ]
+    if scope_note:
+        lines.append(f"ℹ️ {scope_note}")
     for it in matches_out:
         el_tag = "⭐" if it["is_elite"] else "•"
         lines.append(
@@ -3762,10 +3827,11 @@ def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=Fa
         )
     lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     lines.append(
-        f"🥇 Top-3 (#1-#3): *{presets['top_3']['total_odds']} Oran* (Ort %{presets['top_3']['avg_prob_pct']})\n"
-        f"🥈 Top-4 (#1-#4): *{presets['top_4']['total_odds']} Oran* (Ort %{presets['top_4']['avg_prob_pct']})\n"
-        f"🥉 Top-5 (#1-#5): *{presets['top_5']['total_odds']} Oran* (Ort %{presets['top_5']['avg_prob_pct']})\n"
-        f"🔟 10'lu Tam Oran: *{presets['all_10']['total_odds']}*\n"
+        f"🥇 Top-3 (#1-#3): *{presets['top_3']['total_odds']} Oran* • 3/3: %{presets['top_3']['joint_prob_pct']} • en az 2/3: %{(presets['top_3']['system'] or [{}, {'prob_pct': 0}])[-1].get('prob_pct', 0)}\n"
+        f"🥈 Top-4 (#1-#4): *{presets['top_4']['total_odds']} Oran* • 4/4: %{presets['top_4']['joint_prob_pct']}\n"
+        f"🥉 Top-5 (#1-#5): *{presets['top_5']['total_odds']} Oran* • 5/5: %{presets['top_5']['joint_prob_pct']} • en az 2/5: %{(presets['top_5']['system'] or [{}])[-1].get('prob_pct', 0)}\n"
+        f"🔟 10'lu Havuz: en az 3/10 tutma: %{next((r['prob_pct'] for r in presets['all_10'].get('system', []) if r['min_hits'] == 3), 0)}\n"
+        "💡 Beraberlik kombinesi tümüyle tutması zordur; Sistem (örn. 5'te 2, 10'da 3) daha gerçekçidir.\n"
         "⚠️ _Sonuçlar istatistiksel simülasyondur, garanti değildir._"
     )
     fmt_txt = "\n".join(lines)
@@ -3783,6 +3849,9 @@ def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=Fa
         "ok": True,
         "version": REEF_VERSION,
         "date_scope": scope,
+        "requested_scope": requested_scope,
+        "scope_note": scope_note,
+        "backtest_ref": backtest_ref,
         "elite_only": bool(elite_only),
         "scanned_count": len(scoped),
         "qualified_candidates": len(candidates),
