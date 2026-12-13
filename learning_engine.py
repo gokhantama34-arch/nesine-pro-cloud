@@ -2328,7 +2328,7 @@ def _apply_single_sim_calibration_step(c, scope_key: str, sim_h_xg: float, sim_a
 
     vc = int(cur["verified_count"]) + 1
     sh = int(cur["side_hits"]) + int(side_ok)
-    vh = int(cur["verdict_hits"]) + int(verdict_ok)
+    vh = int(cur["verdict_hits"]) + (1 if verdict_ok == 1 else 0)
     t5 = int(cur["top5_hits"]) + int(top5_ok)
     ex = int(cur["exact_hits"]) + int(exact_ok)
     s_mae = float(cur["sum_xg_mae"]) + float(mae)
@@ -2854,10 +2854,18 @@ def run_simulation_postmortem_autopsy(conn=None) -> dict:
             etype = "CUP_ROTATION_UPSET"
             rc = f"Kupa rotasyon maçında ({lg_nm}) beklenmedik skor ({r['actual_score']}); favori farkı fazla fiyatlandı."
             ca = "Kupa %20 xG farkı sıkıştırması + yüksek kupa eşiği (%74-%76) uygulandı."
+        elif act_hg == act_ag and chk_mkt in ("MS 1", "MS 2") and (vw == 0 or aw_f == 0):
+            etype = "UNEXPECTED_DRAW_MISS"
+            rc = f"Taraf tahmini ({chk_mkt}) verildi ancak maç {r['actual_score']} berabere bitti (xG {sh:.2f}-{sa:.2f}, |ΔxG|={abs(sh-sa):.2f})."
+            ca = "Lig Dixon-Coles rho & beraberlik paritesi öğrenmesine işlendi; yakın xG maçlarında ÇŞ / PAS GEÇ kalkanı sıkılaştırıldı."
         elif (chk_mkt == "MS 2" or chk_mkt == "ÇŞ X2" or (sa >= sh + 0.35 and vw == 0)) and act_hg >= act_ag:
             etype = "AWAY_FAV_OVERCONFIDENCE"
             rc = f"Deplasman favorisi ({aw_nm}) {r['actual_score']} skoruyla kazanamadı (xG {sh:.2f}-{sa:.2f})."
-            ca = "MS 2 eşiği %73'e yükseltildi; deplasman maçlarında ÇŞ X2 / error_memory kilidi aktif."
+            ca = "MS 2 eşiği yükseltildi; deplasman maçlarında ÇŞ X2 / error_memory kilidi aktif."
+        elif (chk_mkt == "MS 1" or chk_mkt == "ÇŞ 1X" or (sh >= sa + 0.35 and vw == 0)) and act_ag > act_hg:
+            etype = "SURPRISE_UPSET_MISS" if (sh >= sa + 0.55) else "HOME_FAV_COLLAPSE"
+            rc = f"Ev sahibi favorisi ({hm_nm}, xG {sh:.2f}-{sa:.2f}) sahasında sürpriz yenilgi aldı ({r['actual_score']})."
+            ca = "Lig/Takım-Taraf hata hafızasına (error_memory_stats) ve sürpriz varyans kalibrasyonuna işlendi."
         elif (chk_mkt == "MS 1" or (sh >= sa + 0.35 and vw == 0)) and act_ag >= act_hg:
             etype = "HOME_FAV_COLLAPSE"
             rc = f"Ev sahibi favorisi ({hm_nm}) üstünlüğünü skora yansıtamadı ({r['actual_score']})."
@@ -3174,16 +3182,16 @@ def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, d
             st_v, _ = evaluate_score_fn(row.get("sim_verdict") or "ÇŞ 1X", fm["ft_score"], ht_score=ht_sc_str)
         except TypeError:
             st_v, _ = evaluate_score_fn(row.get("sim_verdict") or "ÇŞ 1X", fm["ft_score"])
-        verdict_ok = 1 if st_v == "WON" else 0
+        verdict_ok = None if st_v == "VOID" else (1 if st_v == "WON" else 0)
 
-        # Tüm Bülten Ana Analiz Tahmini Doğrulaması
+        # Tüm Bülten Ana Analiz Tahmini Doğrulaması (PAS GEÇ -> VOID/NULL, haksız kayıp sayılmaz!)
         an_pred = str(row.get("analysis_pred") or "").strip()
         if an_pred:
             try:
                 st_an, _ = evaluate_score_fn(an_pred, fm["ft_score"], ht_score=ht_sc_str)
             except TypeError:
                 st_an, _ = evaluate_score_fn(an_pred, fm["ft_score"])
-            an_ok = 1 if st_an == "WON" else 0
+            an_ok = None if st_an == "VOID" else (1 if st_an == "WON" else 0)
         else:
             an_ok = verdict_ok
 
