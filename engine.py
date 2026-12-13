@@ -727,7 +727,7 @@ def _quick_log_match_expectation_to_sim(m):
                 "ht_share": qs.get("league_ht_share") or 0.440,
                 "dispersion": qs.get("league_dispersion") or 16.0,
             }],
-            runs_per_match=2500,
+            runs_per_match=10000 if os.environ.get("NESINE_ANDROID_MODE") == "1" else 200000,
             seed=seed_v,
             temperature=max(0.92, min(1.20, float(glob_cal.get("temperature") or 1.0))),
             dirichlet_params={} if ml_already_cal else (glob_cal.get("dirichlet_params") or {}),
@@ -876,23 +876,51 @@ def _persist_auto_cycle_meta(at_iso: str, summary_dict: dict = None, err_msg: st
         pass
 
 
-def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000):
+def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=200000, force_resim=False):
     """
-    v19.0: Canlı bültendeki BÜTÜN 500 - 1.200+ maçın TAMAMINI tek bir vektörize 6-Bloklu
-    Dixon-Robinson Birth-Process + Hawkes + Lig-MLE + Dirichlet/Isotonic kalibreli matriste
-    simüle eder ve `simulation_logs` tablosuna kaydeder.
+    v32.2: Canlı bültendeki BÜTÜN maçların TAMAMINI bellek-güvenli parçalı (chunked)
+    200.000 iterasyonlu Tek-Gamma + %65 DC/%35 MC Hibrit motorla simüle eder ve
+    `simulation_logs` tablosuna kaydeder.
+    - Halihazırda 200K (`mcse_pct <= 0.14`) ile simüle edilip xG'si değişmemiş (<0.08)
+      PENDING maçları tekrar hesaplamayarak döngüyü hızlandırır; yeni/değişmiş/düşük-run
+      maçların TAMAMINI 200.000 iterasyonla tazeler.
     """
     if not analyzed_matches:
         return {"scanned": 0, "newly_captured": 0, "elapsed_ms": 0.0}
 
     t0 = time.time()
+    is_android = (os.environ.get("NESINE_ANDROID_MODE") == "1")
+    eff_runs = max(500, min(10000 if is_android else 200000, int(runs_per_match or (10000 if is_android else 200000))))
     today = datetime.date.today()
     today_iso = today.isoformat()
-    max_dt = (today + datetime.timedelta(days=3)).isoformat()
+    max_dt = (today + datetime.timedelta(days=7)).isoformat()
+
+    # Mevcut simulation_logs kayitlarini oku (VERIFIED/VOID atlanir; zaten 200K ve xG sabit PENDING atlanabilir)
+    existing_sim_rows = {}
+    try:
+        conn_ex = get_conn()
+        for rx in conn_ex.execute(
+            "SELECT match_key, status, mcse_pct, sim_home_xg, sim_away_xg, mc_home_pct, mc_draw_pct, mc_away_pct, sim_verdict, featured_score FROM simulation_logs"
+        ).fetchall():
+            existing_sim_rows[str(rx[0])] = {
+                "status": str(rx[1] or "PENDING"),
+                "mcse_pct": float(rx[2] or 99.0),
+                "sim_home_xg": float(rx[3] or 0.0),
+                "sim_away_xg": float(rx[4] or 0.0),
+                "mc_home_pct": float(rx[5] or 40.0),
+                "mc_draw_pct": float(rx[6] or 28.0),
+                "mc_away_pct": float(rx[7] or 32.0),
+                "sim_verdict": str(rx[8] or ""),
+                "featured_score": str(rx[9] or "1-0"),
+            }
+        conn_ex.close()
+    except Exception:
+        existing_sim_rows = {}
 
     eligible_matches = []
     eligible_meta = []
     specs = []
+    skipped_already_200k = 0
     any_ml_cal = False
     try:
         lg_acc_map = (compute_ademp_mcse_audit(use_cache=True) or {}).get("league_acc_map") or {}
@@ -911,6 +939,24 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
         # v20.0: Çift-bias düzeltmesi! calc_home_xg / calc_away_xg zaten quant_evaluate_match tarafından kalibre edildi.
         lh = max(0.30, min(3.85, float(intel.get("calc_home_xg") or 1.35)))
         la = max(0.24, min(3.55, float(intel.get("calc_away_xg") or 1.05)))
+
+        _, hk_chk = canonical_team_tokens(m.get("home") or "")
+        _, ak_chk = canonical_team_tokens(m.get("away") or "")
+        mkey_chk = f"{m_date}__{hk_chk}__{ak_chk}"
+        ex_r = existing_sim_rows.get(mkey_chk)
+        if ex_r:
+            if ex_r["status"] in ("VERIFIED", "VOID"):
+                continue
+            if (
+                not force_resim
+                and 0.0 < ex_r["mcse_pct"] <= 0.14
+                and (
+                    eff_runs < 100000
+                    or (abs(ex_r["sim_home_xg"] - lh) < 0.08 and abs(ex_r["sim_away_xg"] - la) < 0.08)
+                )
+            ):
+                skipped_already_200k += 1
+                continue
         learned_b = get_learned_insights_for_match(m.get("league", ""), m.get("home", ""), m.get("away", ""))
         blk_mkts = []
         for mkt_k, em_obj in (learned_b.get("error_memory_league_markets") or {}).items():
@@ -945,13 +991,23 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
         })
 
     if not specs:
-        return {"scanned": 0, "newly_captured": 0, "apex90_count": 0, "strong_signal_count": 0, "elapsed_ms": 0.0}
+        return {
+            "scanned": skipped_already_200k,
+            "simulated_now": 0,
+            "skipped_already_200k": skipped_already_200k,
+            "newly_captured": 0,
+            "apex90_count": 0,
+            "strong_signal_count": 0,
+            "runs_per_match": eff_runs,
+            "total_virtual_matches": 0,
+            "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
+        }
 
     global_cal = get_sim_calibration_params("GLOBAL")
     global_temp = max(0.92, min(1.20, float(global_cal.get("temperature") or 1.0)))
     sim_outputs = batch_simulate_bulletin_matches(
         specs,
-        runs_per_match=runs_per_match,
+        runs_per_match=eff_runs,
         temperature=global_temp,
         dirichlet_params={} if any_ml_cal else (global_cal.get("dirichlet_params") or {}),
         isotonic_knots=[] if any_ml_cal else (global_cal.get("isotonic_knots") or []),
@@ -1089,26 +1145,30 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
 
     _BULLETIN_CACHE["sim_map"] = sim_map
     return {
-        "scanned": len(records),
+        "scanned": len(records) + skipped_already_200k,
+        "simulated_now": len(records),
+        "skipped_already_200k": skipped_already_200k,
         "newly_captured": newly_added,
         "apex90_count": apex90_cnt,
         "strong_signal_count": strong_cnt,
         "draw_radar_count": draw_radar_cnt,
-        "runs_per_match": runs_per_match,
-        "total_virtual_matches": len(records) * runs_per_match,
+        "runs_per_match": eff_runs,
+        "total_virtual_matches": len(records) * eff_runs,
         "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
         "sim_map": sim_map,
     }
 
 
-def simulate_all_bulletin_matches(runs_per_match=5000, force_refresh=False):
+def simulate_all_bulletin_matches(runs_per_match=200000, force_refresh=False):
     """
-    Canlı bültendeki BÜTÜN maçları tek tuşla toplu simüle eder:
-    1) Tüm bülten maçlarını vektörize 2-Devreli Game-State + Dixon-Coles motorundan geçirir.
+    Canlı bültendeki BÜTÜN maçları tek tuşla toplu simüle eder (PC'de 200.000, Android'de 10.000 iterasyon):
+    1) Tüm bülten maçlarını parçalı Tek-Gamma + %65 DC/%35 MC Hibrit motorundan geçirir.
     2) Sonuçları hem canlı bülten önbelleğine (`m["bulk_sim"]`) hem de `simulation_logs` tablosuna yazar.
-    3) Arayüzün her satırda anında gösterebilmesi için `sim_map` sözlüğünü döndürür.
+    3) Önceki simülasyonlardan bitmiş maçları doğrulayıp kök-neden otopsisi + öğrenme döngüsünü çalıştırır.
     """
-    runs_clean = max(1000, min(10000, int(runs_per_match or 5000)))
+    is_android = (os.environ.get("NESINE_ANDROID_MODE") == "1")
+    max_r = 10000 if is_android else 200000
+    runs_clean = max(1000, min(max_r, int(runs_per_match or max_r)))
     bul = fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=force_refresh)
     all_m = bul.get("matches") or []
     res = bulk_capture_all_bulletin_simulations(all_m, runs_per_match=runs_clean)
@@ -1120,16 +1180,23 @@ def simulate_all_bulletin_matches(runs_per_match=5000, force_refresh=False):
         if ck in sim_map:
             cm["bulk_sim"] = sim_map[ck]
 
-    # Önceki günlerde simüle edilip bitmiş maçlar varsa paralel BRID ile anında doğrula!
+    # Önceki günlerde simüle edilip bitmiş maçlar varsa paralel BRID ile anında doğrula ve otopsi yap!
     verified_now = 0
     try:
-        verified_now = auto_verify_and_calibrate_simulations(evaluate_score_vs_prediction, direct_budget=80)
+        verified_now = auto_verify_and_calibrate_simulations(evaluate_score_vs_prediction, direct_budget=180)
+        conn_sa = get_conn()
+        run_simulation_postmortem_autopsy(conn_sa)
+        rebuild_error_memory(conn_sa)
+        conn_sa.commit()
+        conn_sa.close()
     except Exception:
         pass
 
     return {
         "ok": True,
         "match_count": res["scanned"],
+        "simulated_now": res.get("simulated_now", res["scanned"]),
+        "skipped_already_200k": res.get("skipped_already_200k", 0),
         "runs_per_match": runs_clean,
         "total_virtual_matches": res["total_virtual_matches"],
         "elapsed_ms": res["elapsed_ms"],
@@ -1138,23 +1205,23 @@ def simulate_all_bulletin_matches(runs_per_match=5000, force_refresh=False):
         "sim_report": get_simulation_calibration_report(),
         "sim_map": sim_map,
         "message": (
-            f"🎮 {res['scanned']} Maçın TAMAMI Toplu Simüle Edildi! "
+            f"🎮 {res['scanned']} Maçın TAMAMI {runs_clean:,} İterasyonla Simüle Edildi! "
             f"({res['total_virtual_matches']:,} Sanal Maç • {res['elapsed_ms']} ms • "
-            f"+{res['newly_captured']} yeni kayıt • {verified_now} biten maç doğrulandı ve öğrenildi!)"
+            f"+{res['newly_captured']} yeni kayıt • {verified_now} biten maç doğrulandı ve otopsiyle öğrenildi!)"
         ),
     }
 
 
 def run_full_bulletin_simulation_capture(force_refresh=True):
     """
-    Canlı bültendeki TÜM maçları (500-1200+) çeker, analiz eder, vektörize simülasyonla
-    tamamını `simulation_logs` öğrenme havuzuna kaydeder ve biten TÜM maçları (FULL_BULLETIN
-    paralel BRID sorgusu dahil!) anında doğrular ve sisteme öğretir.
+    Canlı bültendeki TÜM maçları çeker, 200.000 iterasyonla (Android'de 10.000) simüle edip
+    `simulation_logs` öğrenme havuzuna kaydeder ve biten TÜM maçları doğrulayıp otopsi + öğrenme yapar.
     """
     global _LAST_AUTO_CAPTURE_TS
     _LAST_AUTO_CAPTURE_TS = 0.0
+    is_android = (os.environ.get("NESINE_ANDROID_MODE") == "1")
     bul = fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=force_refresh)
-    cap_res = bulk_capture_all_bulletin_simulations(bul.get("matches") or [], runs_per_match=2500)
+    cap_res = bulk_capture_all_bulletin_simulations(bul.get("matches") or [], runs_per_match=10000 if is_android else 200000)
     learn_res = auto_resolve_pending_autopsies(force_refresh=True)
     rep = learn_res.get("report") or {}
     v_sims = int(rep.get("verified_simulations") or 0)
@@ -1166,14 +1233,14 @@ def run_full_bulletin_simulation_capture(force_refresh=True):
         "learning": learn_res,
         "sim_report": get_simulation_calibration_report(),
         "message": (
-            f"🚀 Tam Bülten Simülasyon & Öğrenme Tamamlandı: {cap_res['scanned']} canlı maçın TAMAMI "
+            f"🚀 Tam Bülten 200K Simülasyon & Öğrenme Tamamlandı: {cap_res['scanned']} canlı maçın TAMAMI "
             f"({cap_res.get('total_virtual_matches', 0):,} sanal maç / {cap_res['elapsed_ms']} ms) simüle edildi "
             f"(+{cap_res['newly_captured']} yeni kayıt) • {v_sims} simülasyon doğrulandı • +{new_lrn} yeni maç sisteme öğretildi!"
         ),
     }
 
 
-def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegram=False):
+def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_telegram=False):
     """
     v24.0 30 Dakikalık Otonom Tam Bülten Simülasyon, Otopsi ve Öz-Kalibrasyon Döngüsü:
     1) `_AUTO_CYCLE_LOCK` ile çakışmasız tek geçiş (`skip_auto_capture=True`).
@@ -1234,7 +1301,7 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
 
         cap_res = bulk_capture_all_bulletin_simulations(all_matches, runs_per_match=runs_per_match)
         try:
-            auto_capture_daily_bulletin_predictions(all_matches)
+            auto_capture_daily_bulletin_predictions(all_matches, skip_bulk_sim=True)
         except Exception:
             pass
         learn_res = auto_resolve_pending_autopsies(force_refresh=True, direct_budget=int(direct_budget or 450))
@@ -1369,7 +1436,7 @@ def run_30m_autonomous_cycle(runs_per_match=3000, direct_budget=450, send_telegr
         _AUTO_CYCLE_LOCK.release()
 
 
-def auto_capture_daily_bulletin_predictions(analyzed_matches):
+def auto_capture_daily_bulletin_predictions(analyzed_matches, skip_bulk_sim=False):
     """
     1) Canlı Nesine bültenindeki BÜTÜN 500 - 1.200+ maçın tamamını vektörize simülasyonla
        `simulation_logs` öğrenme havuzuna kaydeder (her maçın hem simülasyon hem ana analiz tahmini kontrol edilir!).
@@ -1381,11 +1448,12 @@ def auto_capture_daily_bulletin_predictions(analyzed_matches):
         return 0
     _LAST_AUTO_CAPTURE_TS = now
 
-    # A) Bültendeki TÜM 500-1.200+ maçı tek seferde simüle et ve doğrulama/öğrenme havuzuna kaydet!
-    try:
-        bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
-    except Exception:
-        pass
+    # A) Bültendeki henüz 200K simüle edilmemiş yeni maçları yakala (mevcut 200K satırları asla ezmez!)
+    if not skip_bulk_sim:
+        try:
+            bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=2000)
+        except Exception:
+            pass
 
     # B) En seçkin Elit maçları ayrıca `predictions` tablosuna (OTONOM BÜLTEN) kaydet
     today = datetime.date.today()
