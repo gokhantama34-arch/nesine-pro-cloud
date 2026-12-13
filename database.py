@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v32.2 200K Otonom Bülten Simülasyon + Otopsi & Öğrenme — PC=Telefon=Bulut"
+REEF_VERSION = "Reef Harness v33.0 10-Yıl 118K Arşiv + 10-Faktör Motoru + 1.5 Üst Yasak — PC=Telefon=Bulut"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -271,8 +271,19 @@ def init_db(force: bool = False):
 
 def _init_db_impl():
     os.makedirs(OBSIDIAN_MAIN_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        ensure_db_integrity(DB_PATH)
+    except Exception:
+        pass
+    conn = sqlite3.connect(DB_PATH, timeout=45)
     conn.row_factory = sqlite3.Row
+    try:
+        if _is_cloud_sync_path(DB_PATH):
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA busy_timeout=45000")
+    except Exception:
+        pass
     c = conn.cursor()
 
     c.execute("""CREATE TABLE IF NOT EXISTS predictions (
@@ -708,7 +719,55 @@ def _init_db_impl():
         matches INTEGER DEFAULT 0,
         avg_yellows REAL DEFAULT 4.1,
         avg_reds REAL DEFAULT 0.18,
+        avg_penalties REAL DEFAULT 0.24,
         avg_goals REAL DEFAULT 2.55,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    _ensure_column(c, "referee_profiles", "avg_penalties", "REAL DEFAULT 0.24")
+
+    # v33.0 10 Yıllık Derin Takım & Lig DNA Arşivi (2016-2026, 118.969 Gerçek Maç)
+    c.execute("""CREATE TABLE IF NOT EXISTS team_10yr_dna (
+        team_key TEXT PRIMARY KEY,
+        team_name TEXT,
+        matches INTEGER DEFAULT 0,
+        home_matches INTEGER DEFAULT 0,
+        away_matches INTEGER DEFAULT 0,
+        home_gf_avg REAL DEFAULT 1.40,
+        home_ga_avg REAL DEFAULT 1.10,
+        away_gf_avg REAL DEFAULT 1.10,
+        away_ga_avg REAL DEFAULT 1.40,
+        home_ppg REAL DEFAULT 1.55,
+        away_ppg REAL DEFAULT 1.15,
+        home_fortress_idx REAL DEFAULT 0.40,
+        sot_conv_rate REAL DEFAULT 0.30,
+        shots_pg REAL DEFAULT 12.0,
+        sot_pg REAL DEFAULT 4.2,
+        corners_pg REAL DEFAULT 5.0,
+        yellows_pg REAL DEFAULT 2.0,
+        reds_pg REAL DEFAULT 0.09,
+        draw_rate REAL DEFAULT 26.0,
+        over25_rate REAL DEFAULT 50.0,
+        btts_rate REAL DEFAULT 50.0,
+        ht_lead_hold_rate REAL DEFAULT 78.0,
+        comeback_rate REAL DEFAULT 14.0,
+        latest_elo REAL DEFAULT 1500.0,
+        latest_form5 REAL DEFAULT 7.0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS league_10yr_profile (
+        div_key TEXT PRIMARY KEY,
+        matches INTEGER DEFAULT 0,
+        avg_goals REAL DEFAULT 2.60,
+        home_win_rate REAL DEFAULT 44.5,
+        draw_rate REAL DEFAULT 26.0,
+        away_win_rate REAL DEFAULT 29.5,
+        over25_rate REAL DEFAULT 50.0,
+        btts_rate REAL DEFAULT 50.0,
+        avg_yellows REAL DEFAULT 4.1,
+        avg_reds REAL DEFAULT 0.18,
+        avg_fouls REAL DEFAULT 23.0,
+        avg_corners REAL DEFAULT 9.8,
+        avg_sot REAL DEFAULT 8.4,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
 
@@ -1075,12 +1134,120 @@ def recalc_stats(conn=None):
         conn.close()
 
 
+def _is_cloud_sync_path(path_str: str) -> bool:
+    p_low = str(path_str or "").replace("\\", "/").lower()
+    return any(tok in p_low for tok in ("google_drive", "google drive", "googledrive", "onedrive", "dropbox", "icloud"))
+
+
+def _local_backup_db_path() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(USER_HOME, ".nesine_pro_backup")
+    return os.path.join(base, "NesineProQuant", "match_history_clean.db")
+
+
+def ensure_db_integrity(db_path: str = None) -> bool:
+    """
+    Açılışta SQLite bütünlük denetimi (`PRAGMA quick_check`):
+    - Google Drive / OneDrive eşitleme çatışması sonucu `database disk image is malformed`
+      tespit edilirse bozuk dosyayı arşivleyip en güncel sağlam yedekten otomatik kurtarır.
+    - Veritabanı sağlıklıysa Google Drive dışındaki yerel yedeği tazeler.
+    """
+    target = db_path or DB_PATH
+    if not os.path.exists(target) or os.path.getsize(target) < 4096:
+        return True
+    is_ok = False
+    try:
+        conn = sqlite3.connect(target, timeout=20)
+        if _is_cloud_sync_path(target):
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("PRAGMA journal_mode=DELETE")
+            except Exception:
+                pass
+        chk = conn.execute("PRAGMA quick_check").fetchall()
+        conn.close()
+        is_ok = (len(chk) == 1 and str(chk[0][0]).lower() == "ok")
+    except Exception:
+        is_ok = False
+
+    if is_ok:
+        try:
+            if not (os.environ.get("NESINE_ANDROID_MODE") == "1") and not (os.environ.get("NESINE_CLOUD_MASTER") == "1"):
+                bk_path = _local_backup_db_path()
+                os.makedirs(os.path.dirname(bk_path), exist_ok=True)
+                need_bk = (not os.path.exists(bk_path)) or ((os.path.getmtime(target) - os.path.getmtime(bk_path)) > 1800)
+                if need_bk:
+                    tmp_bk = bk_path + ".tmp"
+                    src_c = sqlite3.connect(target, timeout=20)
+                    dst_c = sqlite3.connect(tmp_bk)
+                    with dst_c:
+                        src_c.backup(dst_c)
+                    dst_c.close()
+                    src_c.close()
+                    os.replace(tmp_bk, bk_path)
+        except Exception:
+            pass
+        return True
+
+    # Bozuk veritabanı tespit edildi -> en güncel sağlıklı yedekten otomatik kurtar!
+    candidates = [
+        _local_backup_db_path(),
+        os.path.join(WORKSPACE_DIR, "NesineProAndroid", "app", "src", "main", "assets", "seed_match_history.db"),
+    ]
+    best_src = None
+    best_mtime = -1.0
+    for cand in candidates:
+        if not cand or not os.path.exists(cand) or os.path.getsize(cand) < 4096:
+            continue
+        try:
+            cc = sqlite3.connect(f"file:{cand}?mode=ro", uri=True, timeout=10)
+            cchk = cc.execute("PRAGMA quick_check").fetchall()
+            cc.close()
+            if len(cchk) == 1 and str(cchk[0][0]).lower() == "ok":
+                mt = os.path.getmtime(cand)
+                if mt > best_mtime:
+                    best_mtime = mt
+                    best_src = cand
+        except Exception:
+            pass
+
+    if best_src:
+        import shutil
+        ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        try:
+            shutil.move(target, f"{target}.corrupt_{ts_tag}")
+        except Exception:
+            pass
+        for suf in ("-wal", "-shm", "-journal"):
+            try:
+                if os.path.exists(target + suf):
+                    os.remove(target + suf)
+            except Exception:
+                pass
+        shutil.copy2(best_src, target)
+        try:
+            rc = sqlite3.connect(target, timeout=20)
+            if _is_cloud_sync_path(target):
+                rc.execute("PRAGMA journal_mode=DELETE")
+            rc.close()
+        except Exception:
+            pass
+        print(f"[DB_SELF_HEAL] Bozuk SQLite kurtarıldı -> {best_src}")
+        return True
+    return False
+
+
 def get_conn():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = sqlite3.connect(DB_PATH, timeout=45)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
+        if _is_cloud_sync_path(DB_PATH):
+            # Google Drive / OneDrive eşitleme klasöründe WAL split-brain bozulmasını önler!
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA busy_timeout=45000")
+        else:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
     except Exception:
         pass
     return conn
