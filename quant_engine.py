@@ -17,6 +17,7 @@ Temel Prensipler:
 """
 
 import math
+import os
 import re
 import unicodedata
 
@@ -3304,7 +3305,7 @@ def run_vectorized_football_simulation(
 
 def batch_simulate_bulletin_matches(
     match_specs: list,
-    runs_per_match: int = 2000,
+    runs_per_match: int = 200000,
     seed: int = 20261122,
     temperature: float = 1.0,
     dirichlet_params: dict = None,
@@ -3312,18 +3313,34 @@ def batch_simulate_bulletin_matches(
     market_cal: dict = None,
 ) -> list:
     """
-    v19.0 Apex-Quant Toplu Vektörize 6-Bloklu Dixon-Robinson Birth-Process Motoru:
-    Tüm canlı bültendeki 500 - 1.200+ maçın TAMAMINI tek bir 2D float32/int16 NumPy matrisinde
-    (~0.35 sn) simüle eder:
-    - Maç/Lig bazlı öğrenilmiş `rho`, `ht_share` ve `dispersion` (kappa_L) desteği
-    - 6-Bloklu (1'-15' .. 76'-90+') dinamik skor-durumu, Hawkes momentum & maç içi kırmızı kart
-    - Ortalama-koruyan normalizasyon + Dixon-Coles ağırlıklandırması
-    - Dirichlet + PAVA Isotonic 1X2 Kalibrasyonu + İkili Pazar Platt Kalibrasyonu
+    v32.2 Bellek-Güvenli Parçalı (Chunked) 200.000 İterasyonlu Tam Bülten Simülatörü:
+    - PC & GitHub Bulut: Bültendeki %100 TÜM maçları 200.000 iterasyon (MCSE ~%0.11) + %65 DC/%35 MC hibrit ile simüle eder.
+    - Android: Bellek koruması için 10.000 üst sınırıyla çalışır ve 200K sonuçları Bulut Beyin'den eşitler.
+    - Otomatik chunking (en fazla ~2.4M hücre/parça) sayesinde 500+ maçta dahi tepe RAM <100 MB kalır.
     """
     if not match_specs:
         return []
     m_cnt = len(match_specs)
-    n = max(500, min(10000, int(runs_per_match or 2000)))
+    is_android = (os.environ.get("NESINE_ANDROID_MODE") == "1")
+    max_runs = 10000 if is_android else 200000
+    n = max(500, min(max_runs, int(runs_per_match or max_runs)))
+
+    max_cells = 1_600_000 if is_android else 2_400_000
+    chunk_sz = max(1, min(m_cnt, max_cells // max(1, n)))
+    if m_cnt > chunk_sz:
+        combined = []
+        for off in range(0, m_cnt, chunk_sz):
+            part = batch_simulate_bulletin_matches(
+                match_specs[off:off + chunk_sz],
+                runs_per_match=n,
+                seed=int(seed) + off * 7919,
+                temperature=temperature,
+                dirichlet_params=dirichlet_params,
+                isotonic_knots=isotonic_knots,
+                market_cal=market_cal,
+            )
+            combined.extend(part)
+        return combined
 
     try:
         import numpy as np
@@ -3429,15 +3446,14 @@ def batch_simulate_bulletin_matches(
         ht_tot = ht_h + ht_a
         h2_tot = h2_h + h2_a
 
-        lh64 = lh.astype(np.float64)
-        la64 = la.astype(np.float64)
-        rho_eff_arr = np.clip(rho_arr * 0.78, -0.16, 0.06)
-        w = np.ones((m_cnt, n), dtype=np.float64)
-        w = np.where((ft_h == 0) & (ft_a == 0), np.maximum(0.25, 1.0 - lh64 * la64 * rho_eff_arr), w)
-        w = np.where((ft_h == 1) & (ft_a == 0), np.maximum(0.25, 1.0 + la64 * rho_eff_arr), w)
-        w = np.where((ft_h == 0) & (ft_a == 1), np.maximum(0.25, 1.0 + lh64 * rho_eff_arr), w)
-        w = np.where((ft_h == 1) & (ft_a == 1), np.maximum(0.25, 1.0 - rho_eff_arr), w)
-        w_sum = np.maximum(1.0, w.sum(axis=1))
+        rho_eff_f32 = np.clip(rho_arr * 0.78, -0.16, 0.06).astype(np.float32)
+        w = np.ones((m_cnt, n), dtype=np.float32)
+        w = np.where((ft_h == 0) & (ft_a == 0), np.maximum(np.float32(0.25), np.float32(1.0) - lh * la * rho_eff_f32), w)
+        w = np.where((ft_h == 1) & (ft_a == 0), np.maximum(np.float32(0.25), np.float32(1.0) + la * rho_eff_f32), w)
+        w = np.where((ft_h == 0) & (ft_a == 1), np.maximum(np.float32(0.25), np.float32(1.0) + lh * rho_eff_f32), w)
+        w = np.where((ft_h == 1) & (ft_a == 1), np.maximum(np.float32(0.25), np.float32(1.0) - rho_eff_f32), w)
+        w_sum = np.maximum(1.0, w.sum(axis=1, dtype=np.float64))
+        rho_eff_arr = rho_eff_f32.astype(np.float64)
 
         ms1_m = ft_h > ft_a
         msx_m = ft_h == ft_a
