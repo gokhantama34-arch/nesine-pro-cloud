@@ -1622,6 +1622,33 @@ def refresh_learning_snapshot():
     except Exception:
         pass
 
+    team_10yr = {}
+    try:
+        c.execute("SELECT * FROM team_10yr_dna")
+        for r in c.fetchall():
+            d = dict(r)
+            team_10yr[d["team_key"]] = d
+    except Exception:
+        pass
+
+    league_10yr = {}
+    try:
+        c.execute("SELECT * FROM league_10yr_profile")
+        for r in c.fetchall():
+            d = dict(r)
+            league_10yr[d["div_key"]] = d
+    except Exception:
+        pass
+
+    ref_profs = {}
+    try:
+        c.execute("SELECT * FROM referee_profiles")
+        for r in c.fetchall():
+            d = dict(r)
+            ref_profs[d["ref_key"]] = d
+    except Exception:
+        pass
+
     hist_corpus = int(sys_meta.get("historical_corpus_matches") or 0)
     cloud_learned = int(sys_meta.get("cloud_learned_matches_total") or 0)
     conn.close()
@@ -1640,6 +1667,9 @@ def refresh_learning_snapshot():
         _MEMORY_SNAPSHOT["htft_patterns"] = htft_patterns
         _MEMORY_SNAPSHOT["league_rich"] = league_rich
         _MEMORY_SNAPSHOT["error_memory"] = error_mem
+        _MEMORY_SNAPSHOT["team_10yr"] = team_10yr
+        _MEMORY_SNAPSHOT["league_10yr"] = league_10yr
+        _MEMORY_SNAPSHOT["referee_profiles"] = ref_profs
         _MEMORY_SNAPSHOT["system_meta"] = sys_meta
         _MEMORY_SNAPSHOT["last_cycle_report"]["total_learned_matches"] = max(tot_learned, hist_corpus, cloud_learned)
         _MEMORY_SNAPSHOT["last_cycle_report"]["historical_corpus_matches"] = hist_corpus
@@ -1725,11 +1755,27 @@ def get_learned_insights_for_match(league: str, home: str, away: str):
     em_h_side = em_map.get(("TEAM_SIDE", f"{hkey_raw}__1")) or em_map.get(("TEAM_SIDE", f"{hkey_scoped}__1"))
     em_a_side = em_map.get(("TEAM_SIDE", f"{akey_raw}__2")) or em_map.get(("TEAM_SIDE", f"{akey_scoped}__2"))
 
+    t10_map = _MEMORY_SNAPSHOT.get("team_10yr") or {}
+    h_10yr = t10_map.get(hkey_raw)
+    a_10yr = t10_map.get(akey_raw)
+    if not h_10yr and hkey_raw and len(hkey_raw) >= 4:
+        for k10, v10 in t10_map.items():
+            if len(k10) >= 4 and (k10 in hkey_raw or hkey_raw in k10):
+                h_10yr = v10
+                break
+    if not a_10yr and akey_raw and len(akey_raw) >= 4:
+        for k10, v10 in t10_map.items():
+            if len(k10) >= 4 and (k10 in akey_raw or akey_raw in k10):
+                a_10yr = v10
+                break
+
     return {
         "league_profile": lg_prof,
         "league_rich": lg_rich,
         "home_profile": h_prof,
         "away_profile": a_prof,
+        "home_10yr_dna": h_10yr,
+        "away_10yr_dna": a_10yr,
         "home_pi": h_pi,
         "away_pi": a_pi,
         "home_strength": h_ss,
@@ -4800,7 +4846,8 @@ def seed_3year_draw_htft_benchmarks(csv_path: str = None, conn=None, force: bool
     import csv
     import os
     from database import init_db
-    init_db()
+    from database import init_db as _init_db
+    _init_db()
     close_after = False
     if conn is None:
         conn = get_conn()
@@ -5080,4 +5127,243 @@ def get_draw_htft_intelligence_report(conn=None) -> dict:
         "top_leagues": top_leagues,
         "avoid_leagues": avoid_leagues,
         "live_stats": live_stats,
+    }
+
+
+def upsert_referee_profile_from_sr(ref_info: dict, total_goals: int = None):
+    """v33.0: Canlı Sportradar hakem verilerini kalıcı `referee_profiles` tablosuna işler."""
+    if not isinstance(ref_info, dict):
+        return
+    rname = str(ref_info.get("name") or "").strip()
+    if len(rname) < 3:
+        return
+    _, rkey = canonical_team_tokens(rname)
+    if not rkey:
+        return
+    try:
+        conn = get_conn()
+        c = conn.cursor()
+        row = c.execute("SELECT matches, avg_yellows, avg_reds, avg_penalties, avg_goals FROM referee_profiles WHERE ref_key=?", (rkey,)).fetchone()
+        ay = float(ref_info.get("avg_yellows") or ref_info.get("yellow_cards_pg") or 4.1)
+        ar = float(ref_info.get("avg_reds") or ref_info.get("red_cards_pg") or 0.18)
+        ap = float(ref_info.get("avg_penalties") or ref_info.get("penalties_pg") or 0.24)
+        if row:
+            n_prev = int(row["matches"] or 0)
+            ag_prev = float(row["avg_goals"] or 2.55)
+            new_ag = round((ag_prev * n_prev + float(total_goals)) / (n_prev + 1), 3) if total_goals is not None else ag_prev
+            c.execute("""UPDATE referee_profiles
+                SET ref_name=?, matches=?, avg_yellows=?, avg_reds=?, avg_penalties=?, avg_goals=?, updated_at=CURRENT_TIMESTAMP
+                WHERE ref_key=?""", (rname, n_prev + 1, round(ay, 2), round(ar, 3), round(ap, 3), new_ag, rkey))
+        else:
+            c.execute("""INSERT OR REPLACE INTO referee_profiles
+                (ref_key, ref_name, matches, avg_yellows, avg_reds, avg_penalties, avg_goals, updated_at)
+                VALUES (?, ?, 1, ?, ?, ?, ?, CURRENT_TIMESTAMP)""",
+                (rkey, rname, round(ay, 2), round(ar, 3), round(ap, 3), round(float(total_goals) if total_goals is not None else 2.55, 3)))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def get_referee_profile_cached(ref_name: str) -> dict:
+    if not ref_name:
+        return {}
+    _, rkey = canonical_team_tokens(ref_name)
+    return (_MEMORY_SNAPSHOT.get("referee_profiles") or {}).get(rkey) or {}
+
+
+def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01-01") -> dict:
+    """
+    v33.0 10 Yıllık Derin Futbol Arşivi İşleyici (2016–2026, ~118.969 gerçek maç):
+    `scratch_data/Matches.csv` içindeki 10 yıllık tüm maçların şut, isabetli şut, korner,
+    sarı/kırmızı kart, iç saha kalesi, ilk yarı skor koruma/geri dönüş, Elo ve Form5
+    verilerini çıkarıp `team_10yr_dna` ve `league_10yr_profile` tablolarına kaydeder.
+    """
+    import csv as _csv
+    import os as _os
+    if not csv_path:
+        csv_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scratch_data", "Matches.csv")
+    if not _os.path.exists(csv_path):
+        return {"ok": False, "error": f"CSV bulunamadı: {csv_path}"}
+
+    t_agg = {}  # key -> dict of accumulators
+    l_agg = {}  # div -> dict of accumulators
+    total_rows = 0
+
+    def _f(v, default=None):
+        try:
+            if v is None or v == "":
+                return default
+            return float(v)
+        except Exception:
+            return default
+
+    with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+        rdr = _csv.DictReader(f)
+        for row in rdr:
+            dt = str(row.get("MatchDate") or "")[:10]
+            if not dt or dt < min_year:
+                continue
+            hg = _f(row.get("FTHome"))
+            ag = _f(row.get("FTAway"))
+            if hg is None or ag is None:
+                continue
+            hg, ag = int(hg), int(ag)
+            home = str(row.get("HomeTeam") or "").strip()
+            away = str(row.get("AwayTeam") or "").strip()
+            div = str(row.get("Division") or "GENEL").strip()
+            if not home or not away:
+                continue
+            total_rows += 1
+
+            hth = _f(row.get("HTHome"))
+            hta = _f(row.get("HTAway"))
+            hs = _f(row.get("HomeShots"))
+            as_ = _f(row.get("AwayShots"))
+            ht_s = _f(row.get("HomeTarget"))
+            at_s = _f(row.get("AwayTarget"))
+            hc = _f(row.get("HomeCorners"))
+            ac = _f(row.get("AwayCorners"))
+            hf = _f(row.get("HomeFouls"))
+            af = _f(row.get("AwayFouls"))
+            hy = _f(row.get("HomeYellow"))
+            ay = _f(row.get("AwayYellow"))
+            hr = _f(row.get("HomeRed"))
+            ar = _f(row.get("AwayRed"))
+            helo = _f(row.get("HomeElo"))
+            aelo = _f(row.get("AwayElo"))
+            hf5 = _f(row.get("Form5Home"))
+            af5 = _f(row.get("Form5Away"))
+
+            # League accumulator
+            la = l_agg.setdefault(div, {"n": 0, "g": 0, "hw": 0, "d": 0, "aw": 0, "o25": 0, "kg": 0, "y": 0.0, "yn": 0, "r": 0.0, "rn": 0, "fl": 0.0, "fln": 0, "cn": 0.0, "cnn": 0, "sot": 0.0, "sotn": 0})
+            la["n"] += 1
+            la["g"] += (hg + ag)
+            if hg > ag: la["hw"] += 1
+            elif hg == ag: la["d"] += 1
+            else: la["aw"] += 1
+            if (hg + ag) >= 3: la["o25"] += 1
+            if hg >= 1 and ag >= 1: la["kg"] += 1
+            if hy is not None and ay is not None: la["y"] += (hy + ay); la["yn"] += 1
+            if hr is not None and ar is not None: la["r"] += (hr + ar); la["rn"] += 1
+            if hf is not None and af is not None: la["fl"] += (hf + af); la["fln"] += 1
+            if hc is not None and ac is not None: la["cn"] += (hc + ac); la["cnn"] += 1
+            if ht_s is not None and at_s is not None: la["sot"] += (ht_s + at_s); la["sotn"] += 1
+
+            # Team accumulators (home & away)
+            for side, tname, gf, ga, my_ht, op_ht, sh, sot, cor, yel, red, elo, f5 in (
+                ("H", home, hg, ag, hth, hta, hs, ht_s, hc, hy, hr, helo, hf5),
+                ("A", away, ag, hg, hta, hth, as_, at_s, ac, ay, ar, aelo, af5),
+            ):
+                _, tk = canonical_team_tokens(tname)
+                if not tk:
+                    continue
+                ta = t_agg.setdefault(tk, {
+                    "name": tname, "n": 0, "hn": 0, "an": 0,
+                    "hgf": 0, "hga": 0, "agf": 0, "aga": 0, "hpts": 0, "apts": 0,
+                    "sh": 0.0, "shn": 0, "sot": 0.0, "sotn": 0, "sot_g": 0.0,
+                    "cor": 0.0, "corn": 0, "yel": 0.0, "yeln": 0, "red": 0.0, "redn": 0,
+                    "d": 0, "o25": 0, "kg": 0, "ht_lead_n": 0, "ht_lead_hold": 0,
+                    "ht_trail_n": 0, "comeback": 0, "elo": 1500.0, "f5": 7.0,
+                })
+                ta["name"] = tname
+                ta["n"] += 1
+                pts = 3 if gf > ga else (1 if gf == ga else 0)
+                if side == "H":
+                    ta["hn"] += 1; ta["hgf"] += gf; ta["hga"] += ga; ta["hpts"] += pts
+                else:
+                    ta["an"] += 1; ta["agf"] += gf; ta["aga"] += ga; ta["apts"] += pts
+                if gf == ga: ta["d"] += 1
+                if (gf + ga) >= 3: ta["o25"] += 1
+                if gf >= 1 and ga >= 1: ta["kg"] += 1
+                if sh is not None: ta["sh"] += sh; ta["shn"] += 1
+                if sot is not None: ta["sot"] += sot; ta["sotn"] += 1; ta["sot_g"] += gf
+                if cor is not None: ta["cor"] += cor; ta["corn"] += 1
+                if yel is not None: ta["yel"] += yel; ta["yeln"] += 1
+                if red is not None: ta["red"] += red; ta["redn"] += 1
+                if my_ht is not None and op_ht is not None:
+                    if my_ht > op_ht:
+                        ta["ht_lead_n"] += 1
+                        if gf > ga: ta["ht_lead_hold"] += 1
+                    elif my_ht < op_ht:
+                        ta["ht_trail_n"] += 1
+                        if gf >= ga: ta["comeback"] += 1
+                if elo is not None and elo > 500: ta["elo"] = elo
+                if f5 is not None: ta["f5"] = f5
+
+    from database import init_db as _init_db
+    _init_db()
+    conn = get_conn()
+    c = conn.cursor()
+
+    team_rows = []
+    for tk, ta in t_agg.items():
+        if ta["n"] < 8:
+            continue
+        hn = max(1, ta["hn"])
+        an = max(1, ta["an"])
+        n = max(1, ta["n"])
+        hppg = ta["hpts"] / hn
+        appg = ta["apts"] / an
+        sot_conv = (ta["sot_g"] / max(1.0, ta["sot"])) if ta["sotn"] >= 5 else 0.30
+        team_rows.append((
+            tk, ta["name"], n, ta["hn"], ta["an"],
+            round(ta["hgf"] / hn, 3), round(ta["hga"] / hn, 3),
+            round(ta["agf"] / an, 3), round(ta["aga"] / an, 3),
+            round(hppg, 3), round(appg, 3), round(hppg - appg, 3),
+            round(max(0.10, min(0.65, sot_conv)), 3),
+            round(ta["sh"] / ta["shn"], 2) if ta["shn"] >= 5 else 12.0,
+            round(ta["sot"] / ta["sotn"], 2) if ta["sotn"] >= 5 else 4.2,
+            round(ta["cor"] / ta["corn"], 2) if ta["corn"] >= 5 else 5.0,
+            round(ta["yel"] / ta["yeln"], 2) if ta["yeln"] >= 5 else 2.0,
+            round(ta["red"] / ta["redn"], 3) if ta["redn"] >= 5 else 0.09,
+            round(ta["d"] / n * 100.0, 1),
+            round(ta["o25"] / n * 100.0, 1),
+            round(ta["kg"] / n * 100.0, 1),
+            round(ta["ht_lead_hold"] / ta["ht_lead_n"] * 100.0, 1) if ta["ht_lead_n"] >= 5 else 78.0,
+            round(ta["comeback"] / ta["ht_trail_n"] * 100.0, 1) if ta["ht_trail_n"] >= 5 else 14.0,
+            round(ta["elo"], 1), round(ta["f5"], 2),
+        ))
+
+    lg_rows = []
+    for dk, la in l_agg.items():
+        if la["n"] < 20:
+            continue
+        n = la["n"]
+        lg_rows.append((
+            dk, n, round(la["g"] / n, 3),
+            round(la["hw"] / n * 100.0, 1), round(la["d"] / n * 100.0, 1), round(la["aw"] / n * 100.0, 1),
+            round(la["o25"] / n * 100.0, 1), round(la["kg"] / n * 100.0, 1),
+            round(la["y"] / la["yn"], 2) if la["yn"] >= 20 else 4.1,
+            round(la["r"] / la["rn"], 3) if la["rn"] >= 20 else 0.18,
+            round(la["fl"] / la["fln"], 1) if la["fln"] >= 20 else 23.0,
+            round(la["cn"] / la["cnn"], 2) if la["cnn"] >= 20 else 9.8,
+            round(la["sot"] / la["sotn"], 2) if la["sotn"] >= 20 else 8.4,
+        ))
+
+    c.executemany("""INSERT OR REPLACE INTO team_10yr_dna
+        (team_key, team_name, matches, home_matches, away_matches,
+         home_gf_avg, home_ga_avg, away_gf_avg, away_ga_avg,
+         home_ppg, away_ppg, home_fortress_idx, sot_conv_rate,
+         shots_pg, sot_pg, corners_pg, yellows_pg, reds_pg,
+         draw_rate, over25_rate, btts_rate, ht_lead_hold_rate, comeback_rate,
+         latest_elo, latest_form5, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", team_rows)
+    c.executemany("""INSERT OR REPLACE INTO league_10yr_profile
+        (div_key, matches, avg_goals, home_win_rate, draw_rate, away_win_rate,
+         over25_rate, btts_rate, avg_yellows, avg_reds, avg_fouls, avg_corners, avg_sot, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", lg_rows)
+    c.execute("""INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at)
+        VALUES ('historical_corpus_matches', ?, CURRENT_TIMESTAMP)""", (str(total_rows),))
+    conn.commit()
+    conn.close()
+    try:
+        refresh_learning_snapshot()
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "total_matches_10yr": total_rows,
+        "teams_profiled": len(team_rows),
+        "leagues_profiled": len(lg_rows),
     }
