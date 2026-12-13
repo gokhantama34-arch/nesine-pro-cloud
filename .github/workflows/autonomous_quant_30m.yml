@@ -1,11 +1,8 @@
-name: Nesine Pro Quant 24/7 Cloud Brain (v29.0 4x Daily Unified Master)
+name: Nesine Pro Quant 24/7 Cloud Brain (v32.2 200K Full-Bulletin Sim + Autopsy Every 2h)
 
 on:
   schedule:
-    - cron: "17 5 * * *"
-    - cron: "17 11 * * *"
-    - cron: "17 17 * * *"
-    - cron: "17 22 * * *"
+    - cron: "17 */2 * * *"
   workflow_dispatch: {}
 
 concurrency:
@@ -18,7 +15,7 @@ permissions:
 jobs:
   autonomous-cycle:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
