@@ -50,8 +50,8 @@ def main():
     os.environ["NESINE_CLOUD_MASTER"] = "1"
     init_db()
     summary = engine.run_30m_autonomous_cycle(
-        runs_per_match=3000,
-        direct_budget=650,
+        runs_per_match=200000,
+        direct_budget=800,
         send_telegram=True,
     )
 
