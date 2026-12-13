@@ -113,6 +113,11 @@ VERIFIED_WEB_FEEDS = [
     ("gnews_en_soccer_inj", "Global Sakatlık & Kadro RSS", "MEDIA_RSS", "en", "https://news.google.com/rss/search?q=(Premier+League+OR+Champions+League+OR+La+Liga+OR+Serie+A+OR+Bundesliga)+(injury+OR+ruled+out+OR+suspended+OR+lineup)+when:2d&hl=en-US&gl=US&ceid=US:en"),
     # Açık Forumlar (Reddit Futbol & Bahis)
     ("gnews_reddit_soccer", "Reddit Futbol & Bahis Forumu", "FORUM", "en", "https://news.google.com/rss/search?q=(site:reddit.com/r/SoccerBetting+OR+site:reddit.com/r/soccer+OR+site:reddit.com/r/superlig)+when:3d&hl=en-US&gl=US&ceid=US:en"),
+    # v33.0 YouTube Spor/Bahis Yorumcuları & TR Bahis Platformu Analizleri (Canlı HTTP 200 Doğrulanmış)
+    ("yt_tr_iddaa_yorum", "YouTube TR İddaa & Maç Yorumcuları", "YOUTUBE_PUNDIT", "tr", "https://news.google.com/rss/search?q=site:youtube.com+(iddaa+tahmin+OR+ma%C3%A7+yorumu+OR+ma%C3%A7+analizi)+futbol+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
+    ("yt_tr_superlig_analiz", "YouTube TR Süper Lig & Avrupa Analiz", "YOUTUBE_PUNDIT", "tr", "https://news.google.com/rss/search?q=site:youtube.com+(S%C3%BCper+Lig+OR+%C5%9Eampiyonlar+Ligi)+(analiz+OR+tahmin+OR+yorum)+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
+    ("yt_en_football_tips", "YouTube Global Football Predictions", "YOUTUBE_PUNDIT", "en", "https://news.google.com/rss/search?q=site:youtube.com+(football+predictions+OR+soccer+betting+tips+OR+match+preview)+when:3d&hl=en-US&gl=US&ceid=US:en"),
+    ("tr_platform_pundits", "Mackolik/Nesine/Misli/Ekşi Yorumcuları", "PUNDIT", "tr", "https://news.google.com/rss/search?q=(site:eksisozluk.com+OR+site:mackolik.com+OR+site:nesine.com+OR+site:misli.com)+(iddaa+OR+tahmin+OR+kupon+OR+analiz)+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
 ]
 
 _NOISE_KEYWORDS = (
@@ -1274,4 +1279,88 @@ def get_web_intel_swarm_summary(conn=None) -> dict:
         "top_sources": top_sources,
         "active_signals": active_signals,
         "recent_verified": recent_verified,
+    }
+
+
+def compare_external_pundit_text(raw_text: str, bulletin_matches: list) -> dict:
+    """
+    v33.0 WhatsApp / Instagram / YouTube / Bahisçi Yorum Karşılaştırma Motoru:
+    Kullanıcının yapıştırdığı herhangi bir dış tahmin/yorum metnini satır satır ayrıştırır,
+    canlı bültendeki maçlarla eşleştirir ve bizim 10-Faktör 200K Simülasyon + Telegram + Web/YouTube
+    konsensüsüyle birebir karşılaştırır (`✅ TAM MUTABAKAT`, `⚠️ ÇELİŞKİ`, `⛔ 1.5 ÜST YASAKLI`).
+    """
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return {"ok": False, "error": "Karşılaştırılacak yorum/tahmin metni boş.", "comparisons": []}
+    idx_list, _ = _build_bulletin_index(bulletin_matches or [])
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", txt) if len(ln.strip()) >= 4]
+    comparisons = []
+    seen_codes = set()
+    for ln in lines[:60]:
+        lf = _fold_tr(ln)
+        lwords = set(re.findall(r"[a-z0-9]+", lf))
+        ext_mkt, ext_odd = _extract_market_and_odd(ln)
+        best_m = None
+        best_hits = 0
+        for item in idx_list:
+            h_hit = _line_matches_team(lf, lwords, item["h_fold"], item["h_all"])
+            a_hit = _line_matches_team(lf, lwords, item["a_fold"], item["a_all"])
+            sc = (2 if (h_hit and a_hit) else (1 if (h_hit or a_hit) else 0))
+            if sc > best_hits:
+                best_hits = sc
+                best_m = item["match"]
+                if sc == 2:
+                    break
+        if not best_m or best_hits < 1:
+            continue
+        code = str(best_m.get("code") or "")
+        if code in seen_codes and not ext_mkt:
+            continue
+        seen_codes.add(code)
+        an = best_m.get("analysis") or {}
+        qs = ((an.get("intelligence") or {}).get("quant_summary") or {})
+        sim_pred = str(an.get("prediction") or "PAS GEÇ")
+        bsim = best_m.get("bulk_sim") or {}
+        sim_v = str(bsim.get("sim_verdict") or sim_pred)
+        tg_m = str(((an.get("telegram_intel") or {}).get("sharp_consensus_market") or (an.get("telegram_intel") or {}).get("consensus_market") or ""))
+        wb_m = str(((an.get("web_intel") or {}).get("consensus_market") or ""))
+        ed_m = str(((an.get("editor_consensus") or {}).get("top_market") or ""))
+        f10 = qs.get("factors_10") or {}
+
+        is_15_ban = bool(ext_mkt and ("1.5 üst" in ext_mkt.lower() or "1,5 üst" in ext_mkt.lower()))
+        if is_15_ban:
+            verdict_lbl = "⛔ 1.5 ÜST YASAKLI (Oynanabilir gerçek pazar değil)"
+            aligned = False
+        elif not ext_mkt:
+            verdict_lbl = "ℹ️ Metinde net pazar algılanamadı — 10-Faktör Simülasyon baz alındı"
+            aligned = False
+        else:
+            st_al, badge_al = _compute_sim_tg_alignment(ext_mkt, sim_v, str(bsim.get("featured_score") or ""))
+            aligned = (st_al in ("ALIGNED", "EXACT_MATCH"))
+            verdict_lbl = f"✅ TAM MUTABAKAT ({badge_al})" if aligned else f"⚠️ ÇELİŞKİ / DİKKAT (Dış:{ext_mkt} vs Sim:{sim_v})"
+
+        comparisons.append({
+            "code": code,
+            "match": f"{best_m.get('home')} - {best_m.get('away')}",
+            "league": best_m.get("league"),
+            "input_line": ln[:180],
+            "external_market": ext_mkt or "-",
+            "external_odd": ext_odd or _lookup_nesine_market_odd(best_m, ext_mkt) if ext_mkt else 0.0,
+            "sim_verdict": sim_v,
+            "analysis_pred": sim_pred,
+            "sim_p_true": qs.get("p_true", 0.0),
+            "sim_ev_pct": qs.get("ev_pct", 0.0),
+            "factors_10_covered": f10.get("covered_count", 0),
+            "telegram_market": tg_m or "-",
+            "web_youtube_market": wb_m or "-",
+            "editor_market": ed_m or "-",
+            "aligned": aligned,
+            "comparison_verdict": verdict_lbl,
+        })
+
+    return {
+        "ok": True,
+        "matched_count": len(comparisons),
+        "aligned_count": sum(1 for x in comparisons if x["aligned"]),
+        "comparisons": comparisons,
     }
