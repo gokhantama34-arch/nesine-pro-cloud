@@ -36,6 +36,8 @@ _REPLACE_TABLES = (
     "draw_htft_benchmarks",
     "ml_models",
     "referee_profiles",
+    "team_10yr_dna",
+    "league_10yr_profile",
     "system_rules",
     "veto_teams",
     "tg_sources",
