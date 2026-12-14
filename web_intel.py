@@ -71,8 +71,12 @@ except Exception:
 
 
 _SSL_CTX = ssl.create_default_context()
+_RSS_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=_SSL_CTX),
+)
 _RSS_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NesineProQuant/27.0",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NesineProQuant/34.0",
     "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
 }
@@ -118,6 +122,15 @@ VERIFIED_WEB_FEEDS = [
     ("yt_tr_superlig_analiz", "YouTube TR Süper Lig & Avrupa Analiz", "YOUTUBE_PUNDIT", "tr", "https://news.google.com/rss/search?q=site:youtube.com+(S%C3%BCper+Lig+OR+%C5%9Eampiyonlar+Ligi)+(analiz+OR+tahmin+OR+yorum)+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
     ("yt_en_football_tips", "YouTube Global Football Predictions", "YOUTUBE_PUNDIT", "en", "https://news.google.com/rss/search?q=site:youtube.com+(football+predictions+OR+soccer+betting+tips+OR+match+preview)+when:3d&hl=en-US&gl=US&ceid=US:en"),
     ("tr_platform_pundits", "Mackolik/Nesine/Misli/Ekşi Yorumcuları", "PUNDIT", "tr", "https://news.google.com/rss/search?q=(site:eksisozluk.com+OR+site:mackolik.com+OR+site:nesine.com+OR+site:misli.com)+(iddaa+OR+tahmin+OR+kupon+OR+analiz)+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
+    # v34.0 Global Taktik, İleri Veri (xG/Sakatlık), TR Taraftar Forumları & Hakem/MHK Nabzı (Canlı HTTP 200 Doğrulanmış)
+    ("reddit_tactics_analytics", "Reddit r/footballtactics & r/SoccerAnalytics", "FORUM", "en", "https://news.google.com/rss/search?q=(site:reddit.com/r/footballtactics+OR+site:reddit.com/r/SoccerAnalytics)+when:14d&hl=en-US&gl=US&ceid=US:en"),
+    ("tactics_global_portals", "Coaches' Voice / TotalFootballAnalysis / Spielverlagerung", "TACTICS", "en", "https://news.google.com/rss/search?q=(site:totalfootballanalysis.com+OR+site:coachesvoice.com+OR+site:spielverlagerung.com)+when:14d&hl=en-US&gl=US&ceid=US:en"),
+    ("analytics_injuries_global", "FBref / Understat / PremierInjuries / FootyStats / StatsBomb", "ANALYTICS_INJURY", "en", "https://news.google.com/rss/search?q=(site:fbref.com+OR+site:understat.com+OR+site:premierinjuries.com+OR+site:footystats.org+OR+site:statsbomb.com)+(injury+OR+xG+OR+preview+OR+lineup)+when:7d&hl=en-US&gl=US&ceid=US:en"),
+    ("tr_fan_forums", "TR Taraftar Forumları (GSCimbom/Antu/Forza/BordoMavi/DH)", "TR_FORUM", "tr", "https://news.google.com/rss/search?q=(site:gscimbom.com+OR+site:antu.com+OR+site:forzabesiktas.com+OR+site:bordomavi.net+OR+site:forum.donanimhaber.com)+(mac+OR+kadro+OR+sakat+OR+hakem+OR+ilk+11)+when:7d&hl=tr&gl=TR&ceid=TR:tr"),
+    ("tr_referee_mhk_pulse", "TR Hakem / MHK / VAR / Kart Gündemi", "REFEREE_PULSE", "tr", "https://news.google.com/rss/search?q=(MHK+OR+VAR+OR+penalt%C4%B1+OR+k%C4%B1rm%C4%B1z%C4%B1+kart)+S%C3%BCper+Lig+when:4d&hl=tr&gl=TR&ceid=TR:tr"),
+    ("tr_referee_general", "Futbol Hakem Atamaları & Analiz", "REFEREE_PULSE", "tr", "https://news.google.com/rss/search?q=hakem+futbol+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
+    ("tactics_yt_tr_global", "Taktik YouTube (Orta Çizgi/Taktik Mania/Socrates/Tifo)", "TACTICS", "tr", "https://news.google.com/rss/search?q=site:youtube.com+(Orta+Cizgi+OR+Taktik+Mania+OR+Socrates+Dergi+OR+Tifo+Football+OR+Coaches+Voice)+(analiz+OR+taktik+OR+tactics)+when:14d&hl=tr&gl=TR&ceid=TR:tr"),
+    ("transfermarkt_tr_pulse", "Transfermarkt TR Sakatlık, Kadro & Hakem", "ANALYTICS_INJURY", "tr", "https://news.google.com/rss/search?q=site:transfermarkt.com.tr+(sakat+OR+cezali+OR+hakem+OR+kadro+OR+piyasa)+when:7d&hl=tr&gl=TR&ceid=TR:tr"),
 ]
 
 _NOISE_KEYWORDS = (
@@ -255,7 +268,7 @@ def _fetch_single_rss_feed(feed_tuple: tuple, timeout: int = 7) -> dict:
     t0 = time.time()
     try:
         req = urllib.request.Request(s_url, headers=_RSS_HEADERS)
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+        with _RSS_OPENER.open(req, timeout=timeout) as resp:
             raw_bytes = resp.read(450000)
         xml_txt = _CTRL_CHARS_RE.sub("", raw_bytes.decode("utf-8", errors="ignore"))
         root = ET.fromstring(xml_txt)
@@ -405,10 +418,16 @@ def _classify_and_match_item(item: dict, ext_idx: dict) -> list:
         sig_cat = "INJURY_OUT"
     elif has_crisis:
         sig_cat = "ROTATION_CRISIS"
-    elif src_cat == "PUNDIT":
+    elif src_cat in ("PUNDIT", "YOUTUBE_PUNDIT"):
         sig_cat = "PUNDIT_PICK"
-    elif src_cat == "FORUM":
+    elif src_cat in ("FORUM", "TR_FORUM"):
         sig_cat = "FORUM_SENTIMENT"
+    elif src_cat == "TACTICS":
+        sig_cat = "TACTICAL_PREVIEW"
+    elif src_cat == "REFEREE_PULSE":
+        sig_cat = "REFEREE_INTEL"
+    elif src_cat == "ANALYTICS_INJURY":
+        sig_cat = "ANALYTICS_PREVIEW"
     else:
         sig_cat = "NEWS"
 
@@ -1336,8 +1355,12 @@ def compare_external_pundit_text(raw_text: str, bulletin_matches: list) -> dict:
             aligned = False
         else:
             st_al, badge_al = _compute_sim_tg_alignment(ext_mkt, sim_v, str(bsim.get("featured_score") or ""))
-            aligned = (st_al in ("ALIGNED", "EXACT_MATCH"))
-            verdict_lbl = f"✅ TAM MUTABAKAT ({badge_al})" if aligned else f"⚠️ ÇELİŞKİ / DİKKAT (Dış:{ext_mkt} vs Sim:{sim_v})"
+            aligned = (
+                ext_mkt.strip().lower() == sim_v.strip().lower()
+                or ext_mkt.strip().lower() == sim_pred.strip().lower()
+                or st_al in ("ALIGNED", "EXACT_MATCH", "STRONG_ALIGN", "CONFIRMED", "CONFLUENCE", "SIM_TG_MATCH")
+            )
+            verdict_lbl = f"✅ TAM MUTABAKAT ({ext_mkt} = Sim:{sim_v})" if aligned else f"⚠️ ÇELİŞKİ / DİKKAT (Dış:{ext_mkt} vs Sim:{sim_v})"
 
         comparisons.append({
             "code": code,
