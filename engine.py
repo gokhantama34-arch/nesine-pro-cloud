@@ -1287,6 +1287,13 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
         except Exception:
             web_cycle = {}
 
+        # v34.0 Artımlı Football-Data.co.uk + GitHub Hakem CSV + OpenFootball Senkronizasyonu (12 saatte bir)
+        try:
+            from learning_engine import sync_football_data_co_uk_incremental
+            sync_football_data_co_uk_incremental(force=False, min_interval_sec=43200)
+        except Exception:
+            pass
+
         today_iso = datetime.date.today().isoformat()
         miss_today = [
             m["brid"] for m in all_matches
