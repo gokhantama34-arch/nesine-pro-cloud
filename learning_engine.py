@@ -1769,8 +1769,12 @@ def get_learned_insights_for_match(league: str, home: str, away: str):
                 a_10yr = v10
                 break
 
+    l10_map = _MEMORY_SNAPSHOT.get("league_10yr") or {}
+    lg_10yr = _match_league_10yr_profile(league, l10_map)
+
     return {
         "league_profile": lg_prof,
+        "league_10yr_profile": lg_10yr,
         "league_rich": lg_rich,
         "home_profile": h_prof,
         "away_profile": a_prof,
@@ -5168,26 +5172,281 @@ def upsert_referee_profile_from_sr(ref_info: dict, total_goals: int = None):
 def get_referee_profile_cached(ref_name: str) -> dict:
     if not ref_name:
         return {}
+    ref_map = _MEMORY_SNAPSHOT.get("referee_profiles") or {}
+    if not ref_map:
+        return {}
     _, rkey = canonical_team_tokens(ref_name)
-    return (_MEMORY_SNAPSHOT.get("referee_profiles") or {}).get(rkey) or {}
+    if rkey and rkey in ref_map:
+        return ref_map[rkey]
+    # v34.0 İlk-Harf + Soyad Eşleştirici ("Anthony Taylor" <-> "A Taylor", "Michael Oliver" <-> "M Oliver")
+    parts = [p for p in re.sub(r"[^a-zA-ZçğıöşüÇĞİÖŞÜ ]+", " ", str(ref_name)).strip().split() if p]
+    if len(parts) >= 2:
+        init_ch = norm_txt(parts[0])[:1]
+        surname = norm_txt(parts[-1])
+        if len(surname) >= 4:
+            best_hit = None
+            best_m = -1
+            for k, v in ref_map.items():
+                rn_parts = [p for p in re.sub(r"[^a-zA-ZçğıöşüÇĞİÖŞÜ ]+", " ", str(v.get("ref_name") or "")).strip().split() if p]
+                if len(rn_parts) >= 2:
+                    r_init = norm_txt(rn_parts[0])[:1]
+                    r_sur = norm_txt(rn_parts[-1])
+                    if r_sur == surname and r_init == init_ch:
+                        m_cnt = int(v.get("matches") or 0)
+                        if m_cnt > best_m:
+                            best_m = m_cnt
+                            best_hit = v
+            if best_hit:
+                return best_hit
+    return {}
+
+
+_DIV_LEAGUE_KEYWORDS = (
+    ("T1", ("super lig", "turkiye super", "turkish super")),
+    ("E0", ("ingiltere premier", "premier league")),
+    ("E1", ("championship", "ingiltere 1. lig")),
+    ("E2", ("league one", "ingiltere 2. lig")),
+    ("E3", ("league two", "ingiltere 3. lig")),
+    ("D1", ("almanya bundesliga", "bundesliga")),
+    ("D2", ("2. bundesliga", "almanya 2")),
+    ("I1", ("italya serie a", "serie a")),
+    ("I2", ("italya serie b", "serie b")),
+    ("SP1", ("ispanya la liga", "la liga", "laliga")),
+    ("SP2", ("ispanya 2", "laliga 2", "segunda")),
+    ("F1", ("fransa ligue 1", "ligue 1")),
+    ("F2", ("fransa ligue 2", "ligue 2")),
+    ("N1", ("hollanda eredivisie", "eredivisie")),
+    ("P1", ("portekiz", "primeira")),
+    ("B1", ("belcika", "pro league")),
+    ("SC0", ("iskocya premier", "scottish prem")),
+    ("G1", ("yunanistan super", "greece super")),
+    ("AUT", ("avusturya bundesliga", "austria bundes")),
+    ("DEN", ("danimarka super", "superliga")),
+    ("NOR", ("eliteserien", "norvec")),
+    ("SWE", ("allsvenskan", "isvec")),
+    ("POL", ("ekstraklasa", "polonya")),
+    ("SUI", ("isvicre super", "swiss super")),
+    ("BRA", ("brezilya serie a", "brasileirao")),
+    ("ARG", ("arjantin", "primera lpf")),
+)
+
+
+def _match_league_10yr_profile(league: str, l10_map: dict):
+    if not l10_map or not league:
+        return None
+    ln = norm_txt(league)
+    # 2. liglerin 1. ligle çakışmaması için önce spesifik alt-lig kontrolü
+    if "2. bundesliga" in ln or "almanya 2" in ln:
+        return l10_map.get("D2")
+    if "serie b" in ln or "italya 2" in ln:
+        return l10_map.get("I2")
+    if "ligue 2" in ln or "fransa 2" in ln:
+        return l10_map.get("F2")
+    if "laliga 2" in ln or "ispanya 2" in ln or "segunda" in ln:
+        return l10_map.get("SP2")
+    if "avusturya" in ln or "austria" in ln:
+        return l10_map.get("AUT")
+    if "brezilya" in ln or "brasileirao" in ln:
+        return l10_map.get("BRA")
+    if "turkiye 1. lig" in ln or "tff 1" in ln:
+        return l10_map.get("T1")
+    for div_k, kws in _DIV_LEAGUE_KEYWORDS:
+        if div_k in l10_map and any(kw in ln for kw in kws):
+            return l10_map[div_k]
+    return None
+
+
+def _fit_nn_ridge_synthetic_xg(X_arr, y_arr, w_arr, alpha: float = 25.0):
+    """
+    v34.0 Saf NumPy Kırmızı-Kart Ağırlıklı Negatif-Olmayan (Non-Negative) Ridge Regresyon:
+    min_{beta >= 0} ||sqrt(w) * (X @ beta - y)||^2 + alpha * ||beta||^2
+    Sütunlar: [SoT (İsabetli Şut), OffTarget (İsabetsiz Şut), Corners (Korner)].
+    Sıfır scipy/sklearn bağımlılığı — Android APK + PC + GitHub'da birebir çalışır!
+    """
+    import numpy as np
+    if X_arr.shape[0] < 60:
+        return (0.30, 0.04, 0.025)
+    sw = np.sqrt(np.clip(w_arr, 0.1, 2.0))[:, None]
+    Xw = X_arr * sw
+    yw = y_arr * sw[:, 0]
+    G = (Xw.T @ Xw) + alpha * np.eye(3, dtype=np.float64)
+    c = Xw.T @ yw
+    beta = np.array([0.30, 0.04, 0.025], dtype=np.float64)
+    for _ in range(40):
+        for j in range(3):
+            denom = max(1e-9, float(G[j, j]))
+            num = float(c[j] - (G[j, :] @ beta - G[j, j] * beta[j]))
+            beta[j] = max(0.0, num / denom)
+    w_sot = float(max(0.18, min(0.42, beta[0])))
+    w_soff = float(max(0.008, min(0.085, beta[1])))
+    w_cor = float(max(0.005, min(0.055, beta[2])))
+    return (round(w_sot, 4), round(w_soff, 4), round(w_cor, 4))
+
+
+def _optimize_div_xi_walkforward(div_matches: list) -> float:
+    """
+    v34.0 Saf Python/NumPy Lig-Bazlı Optimal Time-Decay (xi) Yürüyen-İleri (Walk-Forward) Grid Arama:
+    Son ~600 kronolojik maçta Poisson Log-Loss'u minimize eden xi değerini seçer.
+    """
+    if len(div_matches) < 120:
+        return 0.0045
+    sub = div_matches[-600:]
+    lg_h = sum(m["hg"] for m in sub) / max(1, len(sub))
+    lg_a = sum(m["ag"] for m in sub) / max(1, len(sub))
+    lg_h = max(0.85, min(2.20, lg_h))
+    lg_a = max(0.65, min(1.85, lg_a))
+    prior = 4.0
+    best_xi = 0.0045
+    best_ll = 1e18
+
+    for xi in (0.0020, 0.0035, 0.0045, 0.0065, 0.0085):
+        # Her takımın çevrimiçi üstel sönümlü iç/dış hücum & savunma birikimi
+        st = {}  # tk -> [h_w, h_gf, h_ga, a_w, a_gf, a_ga, last_day]
+        ll_sum = 0.0
+        ll_n = 0
+        warmup = min(140, len(sub) // 3)
+        for idx, m in enumerate(sub):
+            day = m["day_ord"]
+            hk, ak = m["hk"], m["ak"]
+            hs = st.get(hk)
+            as_ = st.get(ak)
+            if idx >= warmup:
+                if hs is not None:
+                    dec_h = math.exp(-xi * max(0, day - hs[6]))
+                    hw = hs[0] * dec_h
+                    hatt = ((hs[1] * dec_h + prior * lg_h) / (hw + prior)) / lg_h
+                    hdef = ((hs[2] * dec_h + prior * lg_a) / (hw + prior)) / lg_a
+                else:
+                    hatt = hdef = 1.0
+                if as_ is not None:
+                    dec_a = math.exp(-xi * max(0, day - as_[6]))
+                    aw = as_[3] * dec_a
+                    aatt = ((as_[4] * dec_a + prior * lg_a) / (aw + prior)) / lg_a
+                    adef = ((as_[5] * dec_a + prior * lg_h) / (aw + prior)) / lg_h
+                else:
+                    aatt = adef = 1.0
+                lh = max(0.30, min(3.60, hatt * adef * lg_h))
+                la = max(0.25, min(3.20, aatt * hdef * lg_a))
+                hg, ag = m["hg"], m["ag"]
+                # Negatif Poisson log-olabilirliği (sabit lgamma terimleri sabit olduğu için atlanır)
+                ll_sum += (lh - hg * math.log(lh)) + (la - ag * math.log(la))
+                ll_n += 1
+
+            w_obs = 0.5 if m["red"] else 1.0
+            eg_h = m["eff_hg"]
+            eg_a = m["eff_ag"]
+            if hs is None:
+                st[hk] = [w_obs, w_obs * eg_h, w_obs * eg_a, 0.0, 0.0, 0.0, day]
+            else:
+                dec = math.exp(-xi * max(0, day - hs[6]))
+                hs[0] = hs[0] * dec + w_obs
+                hs[1] = hs[1] * dec + w_obs * eg_h
+                hs[2] = hs[2] * dec + w_obs * eg_a
+                hs[3] *= dec; hs[4] *= dec; hs[5] *= dec
+                hs[6] = day
+            if as_ is None:
+                st[ak] = [0.0, 0.0, 0.0, w_obs, w_obs * eg_a, w_obs * eg_h, day]
+            else:
+                dec = math.exp(-xi * max(0, day - as_[6]))
+                as_[0] *= dec; as_[1] *= dec; as_[2] *= dec
+                as_[3] = as_[3] * dec + w_obs
+                as_[4] = as_[4] * dec + w_obs * eg_a
+                as_[5] = as_[5] * dec + w_obs * eg_h
+                as_[6] = day
+
+        if ll_n >= 40:
+            avg_ll = ll_sum / ll_n
+            if avg_ll < best_ll:
+                best_ll = avg_ll
+                best_xi = xi
+    return best_xi
+
+
+def _fit_league_mle_rho(lh_arr, la_arr, hg_arr, ag_arr, w_arr) -> float:
+    """
+    v34.0 Saf NumPy Lig-Bazlı MLE Dixon-Coles Korelasyon (rho) Optimizasyonu:
+    Altın Oran (Golden-Section) araması ile [-0.20, +0.06] aralığında zaman ağırlıklı
+    tam Dixon-Coles negatif log-olabilirliğini minimize eder (scipy gerektirmez!).
+    """
+    import numpy as np
+    n = len(hg_arr)
+    if n < 80:
+        return -0.11
+    lh = np.clip(lh_arr, 0.30, 3.60)
+    la = np.clip(la_arr, 0.25, 3.30)
+    w = np.clip(w_arr, 0.01, 2.0)
+
+    is_00 = (hg_arr == 0) & (ag_arr == 0)
+    is_10 = (hg_arr == 1) & (ag_arr == 0)
+    is_01 = (hg_arr == 0) & (ag_arr == 1)
+    is_11 = (hg_arr == 1) & (ag_arr == 1)
+
+    p00 = np.exp(-(lh + la))
+    p10 = p00 * lh
+    p01 = p00 * la
+    p11 = p00 * lh * la
+
+    def _nll(rho_v: float) -> float:
+        t00 = np.maximum(0.05, 1.0 - lh * la * rho_v)
+        t10 = np.maximum(0.05, 1.0 + la * rho_v)
+        t01 = np.maximum(0.05, 1.0 + lh * rho_v)
+        t11 = np.maximum(0.05, 1.0 - rho_v)
+        # Normalizasyon faktörü Z_i = 1 + p00*(t00-1) + p10*(t10-1) + p01*(t01-1) + p11*(t11-1)
+        Z = np.maximum(0.5, 1.0 + p00 * (t00 - 1.0) + p10 * (t10 - 1.0) + p01 * (t01 - 1.0) + p11 * (t11 - 1.0))
+        log_tau = np.zeros(n, dtype=np.float64)
+        if np.any(is_00):
+            log_tau[is_00] = np.log(t00[is_00])
+        if np.any(is_10):
+            log_tau[is_10] = np.log(t10[is_10])
+        if np.any(is_01):
+            log_tau[is_01] = np.log(t01[is_01])
+        if np.any(is_11):
+            log_tau[is_11] = math.log(float(t11))
+        # Hafif L2 prior (-0.11 merkezli) az örnekli liglerde aşırı uçları engeller
+        reg = 12.0 * ((rho_v + 0.11) ** 2)
+        return float(np.sum(w * (np.log(Z) - log_tau)) + reg)
+
+    lo, hi = -0.20, 0.06
+    gr = (math.sqrt(5.0) - 1.0) / 2.0
+    c_pt = hi - gr * (hi - lo)
+    d_pt = lo + gr * (hi - lo)
+    fc, fd = _nll(c_pt), _nll(d_pt)
+    for _ in range(28):
+        if fc < fd:
+            hi = d_pt
+            d_pt, fd = c_pt, fc
+            c_pt = hi - gr * (hi - lo)
+            fc = _nll(c_pt)
+        else:
+            lo = c_pt
+            c_pt, fc = d_pt, fd
+            d_pt = lo + gr * (hi - lo)
+            fd = _nll(d_pt)
+    best_rho = 0.5 * (lo + hi)
+    return round(max(-0.20, min(0.06, best_rho)), 4)
 
 
 def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01-01") -> dict:
     """
-    v33.0 10 Yıllık Derin Futbol Arşivi İşleyici (2016–2026, ~118.969 gerçek maç):
-    `scratch_data/Matches.csv` içindeki 10 yıllık tüm maçların şut, isabetli şut, korner,
-    sarı/kırmızı kart, iç saha kalesi, ilk yarı skor koruma/geri dönüş, Elo ve Form5
-    verilerini çıkarıp `team_10yr_dna` ve `league_10yr_profile` tablolarına kaydeder.
+    v34.0 10 Yıllık Derin Futbol Arşivi İşleyici (2016–2026, ~118.969 gerçek maç):
+    1) Lig bazlı Kırmızı-Kart Ağırlıklı (w=0.5) Negatif-Olmayan Ridge Sentetik xG (`SoT`, `OffTarget`, `Corners`).
+    2) Lig bazlı Yürüyen-İleri (Walk-Forward) Optimal Time-Decay `optimal_xi` seçimi.
+    3) Zaman-Bozunumlu + Bayesian Shrinkage (prior=4.0) Ev/Deplasman Hücum & Savunma katsayıları
+       (%70 Sentetik xG + %30 Gerçek Gol -> kaleci/bitiricilik şansını filtreler!), Bitiricilik Regresyonu
+       (`home_xg_overperf`, `away_xg_overperf`) ve Takım Özel İlk Yarı Gol Payı (`team_ht_share`).
+    4) Saf NumPy Altın-Oran MLE ile Lig-Bazlı Dixon-Coles `mle_rho` kalibrasyonu.
     """
     import csv as _csv
     import os as _os
+    import numpy as np
     if not csv_path:
         csv_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "scratch_data", "Matches.csv")
     if not _os.path.exists(csv_path):
         return {"ok": False, "error": f"CSV bulunamadı: {csv_path}"}
 
-    t_agg = {}  # key -> dict of accumulators
-    l_agg = {}  # div -> dict of accumulators
+    t_agg = {}
+    l_agg = {}
+    div_rows = {}
     total_rows = 0
 
     def _f(v, default=None):
@@ -5214,6 +5473,14 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
             div = str(row.get("Division") or "GENEL").strip()
             if not home or not away:
                 continue
+            try:
+                day_ord = datetime.date.fromisoformat(dt).toordinal()
+            except Exception:
+                continue
+            _, hk = canonical_team_tokens(home)
+            _, ak = canonical_team_tokens(away)
+            if not hk or not ak:
+                continue
             total_rows += 1
 
             hth = _f(row.get("HTHome"))
@@ -5234,9 +5501,20 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
             aelo = _f(row.get("AwayElo"))
             hf5 = _f(row.get("Form5Home"))
             af5 = _f(row.get("Form5Away"))
+            has_red = bool((hr or 0.0) > 0 or (ar or 0.0) > 0)
 
-            # League accumulator
-            la = l_agg.setdefault(div, {"n": 0, "g": 0, "hw": 0, "d": 0, "aw": 0, "o25": 0, "kg": 0, "y": 0.0, "yn": 0, "r": 0.0, "rn": 0, "fl": 0.0, "fln": 0, "cn": 0.0, "cnn": 0, "sot": 0.0, "sotn": 0})
+            div_rows.setdefault(div, []).append({
+                "day_ord": day_ord, "hk": hk, "ak": ak, "hg": hg, "ag": ag,
+                "hth": hth, "hta": hta, "hs": hs, "as": as_, "hts": ht_s, "ats": at_s,
+                "hc": hc, "ac": ac, "red": has_red,
+            })
+
+            la = l_agg.setdefault(div, {
+                "n": 0, "g": 0, "hw": 0, "d": 0, "aw": 0, "o25": 0, "kg": 0,
+                "y": 0.0, "yn": 0, "r": 0.0, "rn": 0, "fl": 0.0, "fln": 0,
+                "cn": 0.0, "cnn": 0, "sot": 0.0, "sotn": 0,
+                "ht_g": 0.0, "ft_g_ht": 0.0,
+            })
             la["n"] += 1
             la["g"] += (hg + ag)
             if hg > ag: la["hw"] += 1
@@ -5249,15 +5527,14 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
             if hf is not None and af is not None: la["fl"] += (hf + af); la["fln"] += 1
             if hc is not None and ac is not None: la["cn"] += (hc + ac); la["cnn"] += 1
             if ht_s is not None and at_s is not None: la["sot"] += (ht_s + at_s); la["sotn"] += 1
+            if hth is not None and hta is not None and (hg + ag) > 0:
+                la["ht_g"] += (hth + hta)
+                la["ft_g_ht"] += (hg + ag)
 
-            # Team accumulators (home & away)
-            for side, tname, gf, ga, my_ht, op_ht, sh, sot, cor, yel, red, elo, f5 in (
-                ("H", home, hg, ag, hth, hta, hs, ht_s, hc, hy, hr, helo, hf5),
-                ("A", away, ag, hg, hta, hth, as_, at_s, ac, ay, ar, aelo, af5),
+            for side, tk, tname, gf, ga, my_ht, op_ht, sh, sot, cor, yel, red, elo, f5 in (
+                ("H", hk, home, hg, ag, hth, hta, hs, ht_s, hc, hy, hr, helo, hf5),
+                ("A", ak, away, ag, hg, hta, hth, as_, at_s, ac, ay, ar, aelo, af5),
             ):
-                _, tk = canonical_team_tokens(tname)
-                if not tk:
-                    continue
                 ta = t_agg.setdefault(tk, {
                     "name": tname, "n": 0, "hn": 0, "an": 0,
                     "hgf": 0, "hga": 0, "agf": 0, "aga": 0, "hpts": 0, "apts": 0,
@@ -5265,6 +5542,12 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
                     "cor": 0.0, "corn": 0, "yel": 0.0, "yeln": 0, "red": 0.0, "redn": 0,
                     "d": 0, "o25": 0, "kg": 0, "ht_lead_n": 0, "ht_lead_hold": 0,
                     "ht_trail_n": 0, "comeback": 0, "elo": 1500.0, "f5": 7.0,
+                    # v34.0 Zaman-bozunumlu Sentetik xG & İY payı birikimcileri
+                    "w_h": 0.0, "w_a": 0.0, "w_hgf_eff": 0.0, "w_hga_eff": 0.0,
+                    "w_agf_eff": 0.0, "w_aga_eff": 0.0, "w_syn_h": 0.0, "w_syn_a": 0.0,
+                    "w_act_h": 0.0, "w_act_a": 0.0, "w_syn_h_n": 0.0, "w_syn_a_n": 0.0,
+                    "w_lg_h_ref": 0.0, "w_lg_a_ref": 0.0,
+                    "w_ht_g": 0.0, "w_ft_g": 0.0,
                 })
                 ta["name"] = tname
                 ta["n"] += 1
@@ -5291,11 +5574,154 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
                 if elo is not None and elo > 500: ta["elo"] = elo
                 if f5 is not None: ta["f5"] = f5
 
+    # v34.0 PASS 1-4: Lig Bazlı Sentetik xG + Optimal xi + Time-Decay/Bayesian Shrinkage + MLE Dixon-Coles rho
+    div_params = {}
+    for div, mlist in div_rows.items():
+        if len(mlist) < 20:
+            continue
+        mlist.sort(key=lambda x: x["day_ord"])
+        max_day = mlist[-1]["day_ord"]
+
+        # Pass 1: Kırmızı-kart ağırlıklı Non-Negative Ridge Sentetik xG
+        x_rows = []
+        y_rows = []
+        w_rows = []
+        for m in mlist:
+            w_r = 0.5 if m["red"] else 1.0
+            if m["hts"] is not None and m["hs"] is not None and m["hc"] is not None:
+                x_rows.append([max(0.0, m["hts"]), max(0.0, m["hs"] - m["hts"]), max(0.0, m["hc"])])
+                y_rows.append(float(m["hg"]))
+                w_rows.append(w_r)
+            if m["ats"] is not None and m["as"] is not None and m["ac"] is not None:
+                x_rows.append([max(0.0, m["ats"]), max(0.0, m["as"] - m["ats"]), max(0.0, m["ac"])])
+                y_rows.append(float(m["ag"]))
+                w_rows.append(w_r)
+        if len(x_rows) >= 80:
+            w_sot, w_soff, w_cor = _fit_nn_ridge_synthetic_xg(
+                np.array(x_rows, dtype=np.float64),
+                np.array(y_rows, dtype=np.float64),
+                np.array(w_rows, dtype=np.float64),
+                alpha=25.0,
+            )
+        else:
+            w_sot, w_soff, w_cor = (0.30, 0.04, 0.025)
+
+        # Her maç için Sentetik xG ve %70 Sentetik xG + %30 Gerçek Gol efektif gol hesabı
+        for m in mlist:
+            if m["hts"] is not None and m["hs"] is not None and m["hc"] is not None:
+                s_h = w_sot * max(0.0, m["hts"]) + w_soff * max(0.0, m["hs"] - m["hts"]) + w_cor * max(0.0, m["hc"])
+                m["syn_h"] = max(0.05, min(5.5, s_h))
+                m["eff_hg"] = 0.70 * m["syn_h"] + 0.30 * float(m["hg"])
+            else:
+                m["syn_h"] = None
+                m["eff_hg"] = float(m["hg"])
+            if m["ats"] is not None and m["as"] is not None and m["ac"] is not None:
+                s_a = w_sot * max(0.0, m["ats"]) + w_soff * max(0.0, m["as"] - m["ats"]) + w_cor * max(0.0, m["ac"])
+                m["syn_a"] = max(0.05, min(5.5, s_a))
+                m["eff_ag"] = 0.70 * m["syn_a"] + 0.30 * float(m["ag"])
+            else:
+                m["syn_a"] = None
+                m["eff_ag"] = float(m["ag"])
+
+        # Pass 2: Lig bazlı optimal time-decay xi
+        opt_xi = _optimize_div_xi_walkforward(mlist)
+
+        # Pass 3: Zaman-bozunumlu lig ortalaması ve takım hücum/savunma + takım özel İY gol payı
+        sum_w = 0.0
+        sum_wh = 0.0
+        sum_wa = 0.0
+        div_t = {}  # lokal lig içi MLE rho için hızlı birikim
+        for m in mlist:
+            days_ago = max(0, max_day - m["day_ord"])
+            wt = math.exp(-opt_xi * days_ago) * (0.5 if m["red"] else 1.0)
+            m["wt"] = wt
+            sum_w += wt
+            sum_wh += wt * m["eff_hg"]
+            sum_wa += wt * m["eff_ag"]
+
+            hk, ak = m["hk"], m["ak"]
+            dh = div_t.setdefault(hk, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            da = div_t.setdefault(ak, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            dh[0] += wt; dh[1] += wt * m["eff_hg"]; dh[2] += wt * m["eff_ag"]
+            da[3] += wt; da[4] += wt * m["eff_ag"]; da[5] += wt * m["eff_hg"]
+
+        lg_h_eff = max(0.75, min(2.30, sum_wh / max(1e-6, sum_w)))
+        lg_a_eff = max(0.60, min(2.00, sum_wa / max(1e-6, sum_w)))
+
+        for m in mlist:
+            wt = m["wt"]
+            hk, ak = m["hk"], m["ak"]
+            th = t_agg.get(hk)
+            ta_ = t_agg.get(ak)
+            if th is not None:
+                th["w_h"] += wt
+                th["w_hgf_eff"] += wt * m["eff_hg"]
+                th["w_hga_eff"] += wt * m["eff_ag"]
+                th["w_lg_h_ref"] += wt * lg_h_eff
+                th["w_lg_a_ref"] += wt * lg_a_eff
+                if m["syn_h"] is not None:
+                    th["w_syn_h"] += wt * m["syn_h"]
+                    th["w_act_h"] += wt * float(m["hg"])
+                    th["w_syn_h_n"] += wt
+                if m["hth"] is not None and m["hta"] is not None and (m["hg"] + m["ag"]) > 0:
+                    th["w_ht_g"] += wt * float(m["hth"] + m["hta"])
+                    th["w_ft_g"] += wt * float(m["hg"] + m["ag"])
+            if ta_ is not None:
+                ta_["w_a"] += wt
+                ta_["w_agf_eff"] += wt * m["eff_ag"]
+                ta_["w_aga_eff"] += wt * m["eff_hg"]
+                ta_["w_lg_h_ref"] += wt * lg_h_eff
+                ta_["w_lg_a_ref"] += wt * lg_a_eff
+                if m["syn_a"] is not None:
+                    ta_["w_syn_a"] += wt * m["syn_a"]
+                    ta_["w_act_a"] += wt * float(m["ag"])
+                    ta_["w_syn_a_n"] += wt
+                if m["hth"] is not None and m["hta"] is not None and (m["hg"] + m["ag"]) > 0:
+                    ta_["w_ht_g"] += wt * float(m["hth"] + m["hta"])
+                    ta_["w_ft_g"] += wt * float(m["hg"] + m["ag"])
+
+        # Pass 4: Saf NumPy MLE Dixon-Coles rho_L (son 1.000 maçta zaman-ağırlıklı)
+        prior_s = 4.0
+        sub_rho = mlist[-1000:]
+        lh_list, la_list, hg_list, ag_list, wr_list = [], [], [], [], []
+        for m in sub_rho:
+            dh = div_t[m["hk"]]
+            da = div_t[m["ak"]]
+            hatt = ((dh[1] + prior_s * lg_h_eff) / (dh[0] + prior_s)) / lg_h_eff
+            hdef = ((dh[2] + prior_s * lg_a_eff) / (dh[0] + prior_s)) / lg_a_eff
+            aatt = ((da[4] + prior_s * lg_a_eff) / (da[3] + prior_s)) / lg_a_eff
+            adef = ((da[5] + prior_s * lg_h_eff) / (da[3] + prior_s)) / lg_h_eff
+            lh_list.append(hatt * adef * lg_h_eff)
+            la_list.append(aatt * hdef * lg_a_eff)
+            hg_list.append(m["hg"])
+            ag_list.append(m["ag"])
+            wr_list.append(m["wt"])
+
+        mle_rho = _fit_league_mle_rho(
+            np.array(lh_list, dtype=np.float64),
+            np.array(la_list, dtype=np.float64),
+            np.array(hg_list, dtype=np.int32),
+            np.array(ag_list, dtype=np.int32),
+            np.array(wr_list, dtype=np.float64),
+        )
+        la_info = l_agg[div]
+        avg_ht_sh = (la_info["ht_g"] / la_info["ft_g_ht"]) if la_info["ft_g_ht"] >= 100 else 0.438
+        avg_ht_sh = round(max(0.40, min(0.47, avg_ht_sh)), 4)
+        div_params[div] = {
+            "mle_rho": mle_rho,
+            "optimal_xi": opt_xi,
+            "xg_w_sot": w_sot,
+            "xg_w_soff": w_soff,
+            "xg_w_cor": w_cor,
+            "avg_ht_share": avg_ht_sh,
+        }
+
     from database import init_db as _init_db
     _init_db()
     conn = get_conn()
     c = conn.cursor()
 
+    prior_b = 4.0
     team_rows = []
     for tk, ta in t_agg.items():
         if ta["n"] < 8:
@@ -5306,6 +5732,23 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
         hppg = ta["hpts"] / hn
         appg = ta["apts"] / an
         sot_conv = (ta["sot_g"] / max(1.0, ta["sot"])) if ta["sotn"] >= 5 else 0.30
+
+        w_tot = ta["w_h"] + ta["w_a"]
+        ref_h = (ta["w_lg_h_ref"] / w_tot) if w_tot > 0.1 else 1.45
+        ref_a = (ta["w_lg_a_ref"] / w_tot) if w_tot > 0.1 else 1.15
+        td_h_att = ((ta["w_hgf_eff"] + prior_b * ref_h) / (ta["w_h"] + prior_b)) / max(0.5, ref_h)
+        td_h_def = ((ta["w_hga_eff"] + prior_b * ref_a) / (ta["w_h"] + prior_b)) / max(0.5, ref_a)
+        td_a_att = ((ta["w_agf_eff"] + prior_b * ref_a) / (ta["w_a"] + prior_b)) / max(0.5, ref_a)
+        td_a_def = ((ta["w_aga_eff"] + prior_b * ref_h) / (ta["w_a"] + prior_b)) / max(0.5, ref_h)
+
+        syn_h_xg = (ta["w_syn_h"] / ta["w_syn_h_n"]) if ta["w_syn_h_n"] >= 1.5 else (ta["hgf"] / hn)
+        syn_a_xg = (ta["w_syn_a"] / ta["w_syn_a_n"]) if ta["w_syn_a_n"] >= 1.5 else (ta["agf"] / an)
+        h_overperf = ((ta["w_act_h"] - ta["w_syn_h"]) / (ta["w_syn_h_n"] + 3.0)) if ta["w_syn_h_n"] >= 2.0 else 0.0
+        a_overperf = ((ta["w_act_a"] - ta["w_syn_a"]) / (ta["w_syn_a_n"] + 3.0)) if ta["w_syn_a_n"] >= 2.0 else 0.0
+        # Takım özel İlk Yarı Gol Payı (Bayesian shrinkage -> 0.438)
+        t_ht_sh = (ta["w_ht_g"] + 20.0 * 0.438) / (ta["w_ft_g"] + 20.0)
+        t_ht_sh = max(0.37, min(0.50, t_ht_sh))
+
         team_rows.append((
             tk, ta["name"], n, ta["hn"], ta["an"],
             round(ta["hgf"] / hn, 3), round(ta["hga"] / hn, 3),
@@ -5323,6 +5766,16 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
             round(ta["ht_lead_hold"] / ta["ht_lead_n"] * 100.0, 1) if ta["ht_lead_n"] >= 5 else 78.0,
             round(ta["comeback"] / ta["ht_trail_n"] * 100.0, 1) if ta["ht_trail_n"] >= 5 else 14.0,
             round(ta["elo"], 1), round(ta["f5"], 2),
+            round(max(0.45, min(2.15, td_h_att)), 3),
+            round(max(0.45, min(2.15, td_h_def)), 3),
+            round(max(0.45, min(2.15, td_a_att)), 3),
+            round(max(0.45, min(2.15, td_a_def)), 3),
+            round(max(0.30, min(3.80, syn_h_xg)), 3),
+            round(max(0.25, min(3.40, syn_a_xg)), 3),
+            round(t_ht_sh, 4),
+            round(max(-0.85, min(0.85, h_overperf)), 3),
+            round(max(-0.85, min(0.85, a_overperf)), 3),
+            round(w_tot, 2),
         ))
 
     lg_rows = []
@@ -5330,6 +5783,7 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
         if la["n"] < 20:
             continue
         n = la["n"]
+        dp = div_params.get(dk) or {}
         lg_rows.append((
             dk, n, round(la["g"] / n, 3),
             round(la["hw"] / n * 100.0, 1), round(la["d"] / n * 100.0, 1), round(la["aw"] / n * 100.0, 1),
@@ -5339,6 +5793,12 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
             round(la["fl"] / la["fln"], 1) if la["fln"] >= 20 else 23.0,
             round(la["cn"] / la["cnn"], 2) if la["cnn"] >= 20 else 9.8,
             round(la["sot"] / la["sotn"], 2) if la["sotn"] >= 20 else 8.4,
+            dp.get("mle_rho", -0.11),
+            dp.get("optimal_xi", 0.0045),
+            dp.get("xg_w_sot", 0.30),
+            dp.get("xg_w_soff", 0.04),
+            dp.get("xg_w_cor", 0.025),
+            dp.get("avg_ht_share", 0.438),
         ))
 
     c.executemany("""INSERT OR REPLACE INTO team_10yr_dna
@@ -5347,12 +5807,16 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
          home_ppg, away_ppg, home_fortress_idx, sot_conv_rate,
          shots_pg, sot_pg, corners_pg, yellows_pg, reds_pg,
          draw_rate, over25_rate, btts_rate, ht_lead_hold_rate, comeback_rate,
-         latest_elo, latest_form5, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", team_rows)
+         latest_elo, latest_form5,
+         td_home_att, td_home_def, td_away_att, td_away_def,
+         syn_home_xg, syn_away_xg, team_ht_share, home_xg_overperf, away_xg_overperf, weighted_matches,
+         updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", team_rows)
     c.executemany("""INSERT OR REPLACE INTO league_10yr_profile
         (div_key, matches, avg_goals, home_win_rate, draw_rate, away_win_rate,
-         over25_rate, btts_rate, avg_yellows, avg_reds, avg_fouls, avg_corners, avg_sot, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", lg_rows)
+         over25_rate, btts_rate, avg_yellows, avg_reds, avg_fouls, avg_corners, avg_sot,
+         mle_rho, optimal_xi, xg_w_sot, xg_w_soff, xg_w_cor, avg_ht_share, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", lg_rows)
     c.execute("""INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at)
         VALUES ('historical_corpus_matches', ?, CURRENT_TIMESTAMP)""", (str(total_rows),))
     conn.commit()
@@ -5366,4 +5830,438 @@ def ingest_10year_matches_archive(csv_path: str = None, min_year: str = "2016-01
         "total_matches_10yr": total_rows,
         "teams_profiled": len(team_rows),
         "leagues_profiled": len(lg_rows),
+        "sample_league_mle": {
+            k: div_params[k] for k in ("E0", "T1", "D1", "I1", "SP1", "F1") if k in div_params
+        },
+    }
+
+
+def _parse_fd_date(raw_dt: str) -> str:
+    s = str(raw_dt or "").strip()
+    if not s:
+        return ""
+    if re.match(r"^\d{4}-\d{2}-\d{2}", s):
+        return s[:10]
+    m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})$", s)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y < 100:
+            y += 2000
+        return f"{y:04d}-{mo:02d}-{d:02d}"
+    return ""
+
+
+def sync_football_data_co_uk_incremental(force: bool = False, min_interval_sec: int = 43200) -> dict:
+    """
+    v34.0 Artımlı (Incremental) Açık Futbol CSV/JSON & Gerçek Hakem Profili Senkronizasyonu:
+    - 12 saatte bir (veya force=True) çalışır, asla sıfırdan ağır işlem yapmaz.
+    - 3 gerçek açık kaynak (proxy-bağımsız urllib):
+      1) Football-Data.co.uk resmi CSV'leri (GitHub Cloud / EU üzerinde anlık 2025-26 & 2026-27!)
+      2) GitHub `datasets/football-datasets` Top-5 Avrupa ligi CSV'leri (Türkiye PC dahil %100 erişimli;
+         GERÇEK `Referee`, `HTHG/HTAG`, `HS/AS`, `HST/AST`, `HY/AY`, `HR/AR` içerir!)
+      3) GitHub `openfootball/football.json` 2025-26 & 2026-27 canlı fikstür ve sonuçları (Süper Lig dahil!)
+    - Yalnızca yeni tamamlanan maçları `processed_learning_matches` tablosuna deduplikasyonla ekler ve
+      gerçek hakem kart/kırmızı/gol/penaltı istatistiklerini `referee_profiles` tablosuna yazar!
+    """
+    import csv as _csv
+    import io as _io
+    import ssl as _ssl
+    import urllib.request as _ur
+
+    from database import init_db as _init_db
+    _init_db()
+    conn = get_conn()
+    c = conn.cursor()
+    now_ts = time.time()
+    if not force:
+        try:
+            row = c.execute("SELECT meta_value FROM system_meta WHERE meta_key='last_football_data_sync_ts'").fetchone()
+            if row and row[0] and (now_ts - float(row[0])) < float(min_interval_sec):
+                conn.close()
+                return {"ok": True, "skipped_fresh": True}
+        except Exception:
+            pass
+
+    ctx = _ssl.create_default_context()
+    opener = _ur.build_opener(_ur.ProxyHandler({}), _ur.HTTPSHandler(context=ctx))
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NesineProQuant/34.0"}
+
+    tasks = []
+    # Kaynak 1: GitHub datasets/football-datasets (TR PC & Bulut %100 erişimli + GERÇEK Hakem sütunu!)
+    ds_leagues = (
+        ("premier-league", "İngiltere Premier Lig"),
+        ("bundesliga", "Almanya Bundesliga"),
+        ("la-liga", "İspanya La Liga"),
+        ("serie-a", "İtalya Serie A"),
+        ("ligue-1", "Fransa Ligue 1"),
+    )
+    for slug, lg_lbl in ds_leagues:
+        for sz in ("2526", "2425", "2324"):
+            tasks.append(("csv", f"ds_{slug}_{sz}", lg_lbl, f"https://raw.githubusercontent.com/datasets/football-datasets/main/datasets/{slug}/season-{sz}.csv"))
+
+    # Kaynak 2: Football-Data.co.uk resmi canlı sezon CSV'leri (GitHub Cloud / EU'da tam erişim!)
+    fd_divs = (
+        ("E0", "İngiltere Premier Lig"), ("E1", "İngiltere Championship"),
+        ("T1", "Türkiye Süper Lig"), ("D1", "Almanya Bundesliga"),
+        ("I1", "İtalya Serie A"), ("SP1", "İspanya La Liga"),
+        ("F1", "Fransa Ligue 1"), ("N1", "Hollanda Eredivisie"),
+        ("P1", "Portekiz Primeira Liga"), ("B1", "Belçika Pro League"),
+        ("SC0", "İskoçya Premiership"),
+    )
+    for div_code, lg_lbl in fd_divs:
+        for sz in ("2627", "2526"):
+            tasks.append(("csv", f"fd_{div_code}_{sz}", lg_lbl, f"https://www.football-data.co.uk/mmz4281/{sz}/{div_code}.csv"))
+
+    # Kaynak 3: OpenFootball 2026-27 & 2025-26 JSON sonuçları
+    of_items = (
+        ("2026-27", "en.1", "İngiltere Premier Lig"),
+        ("2026-27", "en.2", "İngiltere Championship"),
+        ("2026-27", "de.1", "Almanya Bundesliga"),
+        ("2026-27", "es.1", "İspanya La Liga"),
+        ("2026-27", "it.1", "İtalya Serie A"),
+        ("2026-27", "fr.1", "Fransa Ligue 1"),
+        ("2026-27", "nl.1", "Hollanda Eredivisie"),
+        ("2026-27", "pt.1", "Portekiz Primeira Liga"),
+        ("2025-26", "tr.1", "Türkiye Süper Lig"),
+        ("2025-26", "sco.1", "İskoçya Premiership"),
+    )
+    for sz_str, code, lg_lbl in of_items:
+        tasks.append(("json", f"of_{sz_str}_{code}", lg_lbl, f"https://raw.githubusercontent.com/openfootball/football.json/master/{sz_str}/{code}.json"))
+
+    def _fetch_one(tk_item):
+        kind, tag, lg_lbl, url = tk_item
+        try:
+            req = _ur.Request(url, headers=hdrs)
+            with opener.open(req, timeout=7) as resp:
+                raw = resp.read(2_500_000).decode("utf-8", errors="ignore")
+            return (True, kind, tag, lg_lbl, raw)
+        except Exception:
+            return (False, kind, tag, lg_lbl, "")
+
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        fetched = list(ex.map(_fetch_one, tasks))
+
+    ref_agg = {}  # ref_key -> {name, n, y, r, g}
+    new_matches = []
+    seen_uids = set()
+    sources_ok = 0
+
+    def _flt(v):
+        try:
+            if v is None or v == "":
+                return None
+            return float(v)
+        except Exception:
+            return None
+
+    for ok, kind, tag, lg_lbl, raw in fetched:
+        if not ok or not raw:
+            continue
+        sources_ok += 1
+        if kind == "csv":
+            try:
+                rdr = _csv.DictReader(_io.StringIO(raw))
+                for row in rdr:
+                    dt = _parse_fd_date(row.get("Date"))
+                    home = str(row.get("HomeTeam") or "").strip()
+                    away = str(row.get("AwayTeam") or "").strip()
+                    hg = _flt(row.get("FTHG"))
+                    ag = _flt(row.get("FTAG"))
+                    if not dt or not home or not away or hg is None or ag is None:
+                        continue
+                    hg_i, ag_i = int(hg), int(ag)
+                    hth = _flt(row.get("HTHG"))
+                    hta = _flt(row.get("HTAG"))
+                    ht_str = f"{int(hth)}-{int(hta)}" if (hth is not None and hta is not None) else ""
+                    _, hk = canonical_team_tokens(home)
+                    _, ak = canonical_team_tokens(away)
+                    uid = f"fd_{dt}_{hk}_{ak}"
+                    if uid not in seen_uids:
+                        seen_uids.add(uid)
+                        new_matches.append((uid, dt, lg_lbl, home, away, f"{hg_i}-{ag_i}", ht_str))
+
+                    # Gerçek hakem profili biriktirme!
+                    ref_raw = str(row.get("Referee") or "").strip()
+                    if ref_raw and len(ref_raw) >= 3:
+                        _, rkey = canonical_team_tokens(ref_raw)
+                        if rkey:
+                            ra = ref_agg.setdefault(rkey, {"name": ref_raw, "n": 0, "y": 0.0, "yn": 0, "r": 0.0, "rn": 0, "g": 0.0})
+                            ra["n"] += 1
+                            ra["g"] += float(hg_i + ag_i)
+                            hy = _flt(row.get("HY"))
+                            ay = _flt(row.get("AY"))
+                            hr = _flt(row.get("HR"))
+                            ar = _flt(row.get("AR"))
+                            if hy is not None and ay is not None:
+                                ra["y"] += (hy + ay); ra["yn"] += 1
+                            if hr is not None and ar is not None:
+                                ra["r"] += (hr + ar); ra["rn"] += 1
+            except Exception:
+                continue
+        elif kind == "json":
+            try:
+                obj = json.loads(raw)
+                for m in (obj.get("matches") or []):
+                    sc = m.get("score") or {}
+                    ft = sc.get("ft")
+                    if not ft or len(ft) < 2 or ft[0] is None or ft[1] is None:
+                        continue
+                    dt = str(m.get("date") or "")[:10]
+                    home = str(m.get("team1") or "").strip()
+                    away = str(m.get("team2") or "").strip()
+                    if not dt or not home or not away:
+                        continue
+                    ht = sc.get("ht")
+                    ht_str = f"{int(ht[0])}-{int(ht[1])}" if (ht and len(ht) >= 2 and ht[0] is not None and ht[1] is not None) else ""
+                    _, hk = canonical_team_tokens(home)
+                    _, ak = canonical_team_tokens(away)
+                    uid = f"of_{dt}_{hk}_{ak}"
+                    if uid not in seen_uids:
+                        seen_uids.add(uid)
+                        new_matches.append((uid, dt, lg_lbl, home, away, f"{int(ft[0])}-{int(ft[1])}", ht_str))
+            except Exception:
+                continue
+
+    inserted_matches = 0
+    if new_matches:
+        before_cnt = c.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone()[0] or 0
+        c.executemany("""INSERT OR IGNORE INTO processed_learning_matches
+            (match_uid, match_date, league, home, away, ft_score, ht_score)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""", new_matches)
+        after_cnt = c.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone()[0] or 0
+        inserted_matches = max(0, after_cnt - before_cnt)
+
+    # Mevcut Sportradar penaltı ortalamalarını koruyarak hakem profillerini güncelle
+    existing_ref_pen = {}
+    try:
+        for r in c.execute("SELECT ref_key, avg_penalties FROM referee_profiles").fetchall():
+            existing_ref_pen[r["ref_key"]] = float(r["avg_penalties"] or 0.24)
+    except Exception:
+        pass
+
+    ref_rows = []
+    for rkey, ra in ref_agg.items():
+        if ra["n"] < 3:
+            continue
+        avg_y = round(ra["y"] / ra["yn"], 2) if ra["yn"] >= 3 else 4.1
+        avg_r = round(ra["r"] / ra["rn"], 3) if ra["rn"] >= 3 else 0.18
+        avg_g = round(ra["g"] / ra["n"], 2)
+        # Varsa Sportradar penaltı oranını koru, yoksa kart yoğunluğundan dengeli prior (0.16..0.38)
+        est_pen = existing_ref_pen.get(rkey)
+        if est_pen is None or abs(est_pen - 0.24) < 1e-4:
+            est_pen = round(max(0.16, min(0.38, 0.24 + (avg_y - 4.1) * 0.022 + (avg_r - 0.18) * 0.12)), 3)
+        ref_rows.append((rkey, ra["name"], ra["n"], avg_y, avg_r, est_pen, avg_g))
+
+    if ref_rows:
+        c.executemany("""INSERT OR REPLACE INTO referee_profiles
+            (ref_key, ref_name, matches, avg_yellows, avg_reds, avg_penalties, avg_goals, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", ref_rows)
+
+    c.execute("""INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at)
+        VALUES ('last_football_data_sync_ts', ?, CURRENT_TIMESTAMP)""", (str(round(now_ts, 1)),))
+    conn.commit()
+    conn.close()
+    try:
+        refresh_learning_snapshot()
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "sources_fetched": sources_ok,
+        "parsed_matches": len(new_matches),
+        "newly_inserted_matches": inserted_matches,
+        "referees_upserted": len(ref_rows),
+    }
+
+
+def compute_reliability_calibration_report(conn=None, max_rows: int = 5000) -> dict:
+    """
+    v34.0 Yürüyen-İleri (Walk-Forward) Brier Score, Log-Loss & 10-Bin Reliability Diagram Denetimi:
+    - Tüm doğrulanmış (`VERIFIED`) `simulation_logs` kayıtları üzerinden saf NumPy ile ölçer.
+    - Referans Eşikler:
+      * Çok Sınıflı Brier Score: 0.6667 = rastgele; 0.56–0.595 = profesyonel keskin model.
+      * Çok Sınıflı Log-Loss: 1.0986 = rastgele; 0.94–0.995 = iyi kalibre; >1.03 = aşırı özgüven uyarısı!
+      * Reliability Diagram (10 kutu): Tahmin olasılığı vs Gerçekleşme sıklığı farkı (ECE).
+    - Otomatik Teşhis + En Yüksek Log-Loss'lu Top-10 En Ağır Hata Maçını raporlar!
+    """
+    import numpy as np
+    close_after = False
+    if conn is None:
+        conn = get_conn()
+        close_after = True
+    try:
+        rows = conn.execute("""
+            SELECT match_date, league, home_team, away_team, actual_score, actual_ht_score,
+                   mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct, mc_btts_pct,
+                   sim_verdict, verdict_won, ou25_correct, btts_correct, ht_correct, featured_score
+            FROM simulation_logs
+            WHERE status='VERIFIED' AND actual_score IS NOT NULL AND actual_score != ''
+            ORDER BY id DESC
+            LIMIT ?
+        """, (int(max_rows),)).fetchall()
+    finally:
+        if close_after:
+            conn.close()
+
+    probs = []
+    targets = []
+    meta_rows = []
+    ou_hits, ou_n = 0, 0
+    bt_hits, bt_n = 0, 0
+    ht_hits, ht_n = 0, 0
+    vd_hits, vd_n = 0, 0
+
+    for r in rows:
+        sc = str(r["actual_score"] or "").strip()
+        if "-" not in sc:
+            continue
+        try:
+            hg, ag = [int(z.strip()) for z in sc.split("-")[:2]]
+        except Exception:
+            continue
+        p1 = float(r["mc_home_pct"] or 0.0) / 100.0
+        px = float(r["mc_draw_pct"] or 0.0) / 100.0
+        p2 = float(r["mc_away_pct"] or 0.0) / 100.0
+        s = p1 + px + p2
+        if s < 0.50:
+            continue
+        p1, px, p2 = p1 / s, px / s, p2 / s
+        y_idx = 0 if hg > ag else (1 if hg == ag else 2)
+        probs.append([p1, px, p2])
+        targets.append(y_idx)
+        meta_rows.append((r, hg, ag, p1, px, p2, y_idx))
+
+        if r["ou25_correct"] is not None:
+            ou_n += 1; ou_hits += int(r["ou25_correct"] or 0)
+        if r["btts_correct"] is not None:
+            bt_n += 1; bt_hits += int(r["btts_correct"] or 0)
+        if r["ht_correct"] is not None:
+            ht_n += 1; ht_hits += int(r["ht_correct"] or 0)
+        if r["verdict_won"] is not None:
+            vd_n += 1; vd_hits += int(r["verdict_won"] or 0)
+
+    n = len(probs)
+    if n == 0:
+        return {
+            "ok": True,
+            "sample_n": 0,
+            "note": "Doğrulanmış simülasyon kaydı henüz yok.",
+            "reliability_bins": [],
+            "worst_10_misses": [],
+        }
+
+    P = np.clip(np.array(probs, dtype=np.float64), 1e-4, 0.9999)
+    P = P / P.sum(axis=1, keepdims=True)
+    Y_idx = np.array(targets, dtype=np.int32)
+    Y_oh = np.zeros_like(P)
+    Y_oh[np.arange(n), Y_idx] = 1.0
+
+    brier_vec = np.sum((P - Y_oh) ** 2, axis=1)
+    p_actual = P[np.arange(n), Y_idx]
+    ll_vec = -np.log(np.clip(p_actual, 1e-4, 1.0))
+
+    brier_score = float(np.mean(brier_vec))
+    log_loss = float(np.mean(ll_vec))
+
+    # 10-Bin Reliability Diagram (tüm 3*N ikili olasılık-sonuç çifti üzerinden)
+    flat_p = P.reshape(-1)
+    flat_y = Y_oh.reshape(-1)
+    bins = []
+    ece_sum = 0.0
+    high_bin_gap = []
+    for bi in range(10):
+        lo_b = bi * 0.10
+        hi_b = (bi + 1) * 0.10
+        mask = (flat_p >= lo_b) & (flat_p < hi_b if bi < 9 else flat_p <= 1.0)
+        cnt = int(np.sum(mask))
+        if cnt == 0:
+            bins.append({
+                "bin": f"{bi*10}-{(bi+1)*10}%",
+                "count": 0,
+                "avg_pred_pct": round((lo_b + hi_b) * 50.0, 1),
+                "actual_freq_pct": None,
+                "gap_pct": 0.0,
+            })
+            continue
+        mp = float(np.mean(flat_p[mask])) * 100.0
+        my = float(np.mean(flat_y[mask])) * 100.0
+        gap = round(my - mp, 2)
+        ece_sum += (cnt / float(flat_p.size)) * abs(my - mp)
+        if bi >= 6 and cnt >= 15:
+            high_bin_gap.append(gap)
+        bins.append({
+            "bin": f"{bi*10}-{(bi+1)*10}%",
+            "count": cnt,
+            "avg_pred_pct": round(mp, 2),
+            "actual_freq_pct": round(my, 2),
+            "gap_pct": gap,
+        })
+
+    # Taraf bazlı (1 / X / 2) sapma analizi
+    outcome_bias = {}
+    for oi, lbl in ((0, "MS 1"), (1, "MS X"), (2, "MS 2")):
+        pred_m = float(np.mean(P[:, oi])) * 100.0
+        act_m = float(np.mean(Y_oh[:, oi])) * 100.0
+        outcome_bias[lbl] = {
+            "avg_pred_pct": round(pred_m, 2),
+            "actual_pct": round(act_m, 2),
+            "bias_pct": round(pred_m - act_m, 2),
+        }
+
+    # Otomatik Kalibrasyon Teşhisi
+    diag_flags = []
+    avg_high_gap = (sum(high_bin_gap) / len(high_bin_gap)) if high_bin_gap else 0.0
+    if log_loss > 1.03 or avg_high_gap <= -4.0:
+        diag_status = "OVERCONFIDENT_WARNING"
+        diag_flags.append("Yüksek olasılıklı kutular (%60+) diyagonalin altında -> Negatif Binom aşırı dağılımını (varyansı) hafif artırmak önerilir.")
+    elif avg_high_gap >= 4.0:
+        diag_status = "UNDERCONFIDENT"
+        diag_flags.append("Model favorilere fazla temkinli -> Elo/Sentetik xG ağırlığı hafifçe yükseltilebilir.")
+    else:
+        diag_status = "WELL_CALIBRATED"
+        diag_flags.append("Olasılık eğrisi diyagonale yakın ve kalibrasyon sağlıklı.")
+
+    draw_bias = outcome_bias["MS X"]["bias_pct"]
+    if draw_bias <= -2.0:
+        diag_flags.append(f"Beraberlik olasılığı gerçektekinden %{abs(draw_bias):.1f} düşük tahmin ediliyor -> MLE rho negatif yönde güçlendirilmeli.")
+    elif draw_bias >= 2.0:
+        diag_flags.append(f"Beraberlik olasılığı gerçektekinden %{draw_bias:.1f} yüksek tahmin ediliyor -> rho hafif yumuşatılabilir.")
+
+    # En Yüksek Log-Loss'lu Top-10 En Ağır Hata Maçı (Hedefli Otopsi)
+    worst_idx = np.argsort(-ll_vec)[:10]
+    worst_10 = []
+    for wi in worst_idx:
+        r, hg, ag, p1, px, p2, y_idx = meta_rows[int(wi)]
+        worst_10.append({
+            "match_date": str(r["match_date"] or "")[:10],
+            "league": str(r["league"] or ""),
+            "match": f"{r['home_team']} - {r['away_team']}",
+            "actual_score": f"{hg}-{ag}",
+            "actual_ht": str(r["actual_ht_score"] or ""),
+            "pred_1x2": f"%{round(p1*100,1)} / %{round(px*100,1)} / %{round(p2*100,1)}",
+            "sim_verdict": str(r["sim_verdict"] or ""),
+            "log_loss": round(float(ll_vec[int(wi)]), 3),
+            "brier": round(float(brier_vec[int(wi)]), 3),
+        })
+
+    return {
+        "ok": True,
+        "sample_n": n,
+        "brier_score": round(brier_score, 4),
+        "brier_benchmark": {"random": 0.6667, "sharp_target": "0.560-0.595"},
+        "log_loss": round(log_loss, 4),
+        "log_loss_benchmark": {"random": 1.0986, "sharp_target": "0.940-0.995", "overconf_limit": 1.03},
+        "ece_pct": round(ece_sum, 2),
+        "diagnosis": {"status": diag_status, "notes": diag_flags},
+        "outcome_bias": outcome_bias,
+        "market_accuracy": {
+            "verdict_hit_pct": round(vd_hits / vd_n * 100.0, 1) if vd_n else 0.0,
+            "verdict_n": vd_n,
+            "ou25_hit_pct": round(ou_hits / ou_n * 100.0, 1) if ou_n else 0.0,
+            "btts_hit_pct": round(bt_hits / bt_n * 100.0, 1) if bt_n else 0.0,
+            "ht_hit_pct": round(ht_hits / ht_n * 100.0, 1) if ht_n else 0.0,
+        },
+        "reliability_bins": bins,
+        "worst_10_misses": worst_10,
+        "disclaimer": "Sonuçlar istatistiksel simülasyondur, tahmin veya garanti değildir.",
     }
