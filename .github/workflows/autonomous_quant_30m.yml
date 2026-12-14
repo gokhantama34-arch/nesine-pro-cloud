@@ -1,4 +1,4 @@
-name: Nesine Pro Quant 24/7 Cloud Brain (v32.2 200K Full-Bulletin Sim + Autopsy Every 2h)
+name: Nesine Pro Quant 24/7 Cloud Brain (v34.0 Synthetic xG + MLE + 200K Sim + Autopsy)
 
 on:
   schedule:
