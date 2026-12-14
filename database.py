@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v33.0 10-Yıl 118K Arşiv + 10-Faktör Motoru + 1.5 Üst Yasak — PC=Telefon=Bulut"
+REEF_VERSION = "Reef Harness v34.0 Sentetik xG + MLE Rho/Xi + Takım İY Payı + Hakem/Forum/Kalibrasyon — PC=Telefon=Bulut"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -754,6 +754,21 @@ def _init_db_impl():
         latest_form5 REAL DEFAULT 7.0,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
+    # v34.0 Zaman-Bozunumlu + Bayesian Shrinkage Sentetik xG, Bitiricilik Regresyonu & Takım Özel İY Payı
+    for col_nm, col_def in (
+        ("td_home_att", "REAL DEFAULT 1.0"),
+        ("td_home_def", "REAL DEFAULT 1.0"),
+        ("td_away_att", "REAL DEFAULT 1.0"),
+        ("td_away_def", "REAL DEFAULT 1.0"),
+        ("syn_home_xg", "REAL DEFAULT 1.38"),
+        ("syn_away_xg", "REAL DEFAULT 1.12"),
+        ("team_ht_share", "REAL DEFAULT 0.438"),
+        ("home_xg_overperf", "REAL DEFAULT 0.0"),
+        ("away_xg_overperf", "REAL DEFAULT 0.0"),
+        ("weighted_matches", "REAL DEFAULT 0.0"),
+    ):
+        _ensure_column(c, "team_10yr_dna", col_nm, col_def)
+
     c.execute("""CREATE TABLE IF NOT EXISTS league_10yr_profile (
         div_key TEXT PRIMARY KEY,
         matches INTEGER DEFAULT 0,
@@ -770,6 +785,16 @@ def _init_db_impl():
         avg_sot REAL DEFAULT 8.4,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
+    # v34.0 Lig-Bazlı MLE Dixon-Coles rho, Optimal Time-Decay xi & Kırmızı-Kart Düzeltmeli Sentetik xG Katsayıları
+    for col_nm, col_def in (
+        ("mle_rho", "REAL DEFAULT -0.11"),
+        ("optimal_xi", "REAL DEFAULT 0.0045"),
+        ("xg_w_sot", "REAL DEFAULT 0.30"),
+        ("xg_w_soff", "REAL DEFAULT 0.04"),
+        ("xg_w_cor", "REAL DEFAULT 0.025"),
+        ("avg_ht_share", "REAL DEFAULT 0.438"),
+    ):
+        _ensure_column(c, "league_10yr_profile", col_nm, col_def)
 
     # v23.0 Simülasyon Maç Sonu Otopsi Kaydı ve Tekrarlayan Hata Örüntüleri
     c.execute("""CREATE TABLE IF NOT EXISTS sim_autopsy_log (
