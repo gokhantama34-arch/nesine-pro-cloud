@@ -64,6 +64,7 @@ def compute_10factor_fundamentals(
 
     h10 = learned.get("home_10yr_dna") or {}
     a10 = learned.get("away_10yr_dna") or {}
+    lg10 = learned.get("league_10yr_profile") or {}
     h_ss = learned.get("home_strength") or {}
     a_ss = learned.get("away_strength") or {}
     mot = intel.get("motivation") or {}
@@ -76,6 +77,10 @@ def compute_10factor_fundamentals(
     tot_dla = 0.0
     tot_dkappa = 0.0
     tot_drho = 0.0
+    ref_tempo_mult = 1.0
+    missing_mult_h = 1.0
+    missing_mult_a = 1.0
+    match_ht_share = None
     covered = 0
 
     # F1: Oyuncu Kalitesi & Kadro Mali Değeri (Transfermarkt / Sportradar EUR)
@@ -111,14 +116,36 @@ def compute_10factor_fundamentals(
         factors.append({"id": "F2", "name": "Oyuncu & Takım Formu", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Güncel form serisi eksik (nötr)"})
 
-    # F3: 10 Yıllık Derin Takım & Lig DNA'sı (2016–2026, 118.969 Maç)
+    # F3: v34.0 10 Yıllık Derin Takım DNA'sı + Zaman-Bozunumlu Sentetik xG + Bitiricilik Regresyonu + Takım İY Payı
     if h10 and a10 and int(h10.get("matches") or 0) >= 15 and int(a10.get("matches") or 0) >= 15:
         covered += 1
         sot_eff_h = float(h10.get("sot_conv_rate") or 0.30) - 0.30
         sot_eff_a = float(a10.get("sot_conv_rate") or 0.30) - 0.30
         elo10_diff = max(-300.0, min(300.0, float(h10.get("latest_elo") or 1500.0) - float(a10.get("latest_elo") or 1500.0)))
-        f3_h = round(max(-0.12, min(0.12, sot_eff_h * 0.35 + (elo10_diff / 300.0) * 0.075)), 3)
-        f3_a = round(max(-0.12, min(0.12, sot_eff_a * 0.35 - (elo10_diff / 300.0) * 0.065)), 3)
+
+        # Zaman-bozunumlu + Bayesian Shrinkage Sentetik xG Hücum/Savunma etkileşimi (kaleci/şans filtresi!)
+        td_h_att = float(h10.get("td_home_att") or 1.0)
+        td_a_def = float(a10.get("td_away_def") or 1.0)
+        td_a_att = float(a10.get("td_away_att") or 1.0)
+        td_h_def = float(h10.get("td_home_def") or 1.0)
+        syn_edge_h = max(-0.08, min(0.08, ((td_h_att * td_a_def) - 1.0) * 0.14))
+        syn_edge_a = max(-0.08, min(0.08, ((td_a_att * td_h_def) - 1.0) * 0.14))
+
+        # Bitiricilik Şansı Ortalamaya Dönüş (xG Overperformance Regression):
+        # Sentetik xG'sinin üstünde şansla gol atan takım hafif geri çekilir, şanssız takım hafif desteklenir!
+        h_ovp = float(h10.get("home_xg_overperf") or 0.0)
+        a_ovp = float(a10.get("away_xg_overperf") or 0.0)
+        reg_h = max(-0.05, min(0.05, -0.14 * h_ovp))
+        reg_a = max(-0.05, min(0.05, -0.14 * a_ovp))
+
+        f3_h = round(max(-0.14, min(0.14, sot_eff_h * 0.24 + (elo10_diff / 300.0) * 0.055 + syn_edge_h + reg_h)), 3)
+        f3_a = round(max(-0.14, min(0.14, sot_eff_a * 0.24 - (elo10_diff / 300.0) * 0.048 + syn_edge_a + reg_a)), 3)
+
+        # Takım bazlı ilk yarı gol payı (fast-starting vs slow-starting HT/FT doğruluğu!)
+        h_htsh = float(h10.get("team_ht_share") or 0.438)
+        a_htsh = float(a10.get("team_ht_share") or 0.438)
+        match_ht_share = round(max(0.39, min(0.475, 0.5 * (h_htsh + a_htsh))), 4)
+
         avg_dr10 = 0.5 * (float(h10.get("draw_rate") or 26.0) + float(a10.get("draw_rate") or 26.0))
         if avg_dr10 >= 29.0:
             tot_drho -= 0.015
@@ -126,10 +153,10 @@ def compute_10factor_fundamentals(
         if avg_red10 >= 0.24:
             tot_dkappa -= 1.5
         tot_dlh += f3_h; tot_dla += f3_a
-        factors.append({"id": "F3", "name": "10 Yıllık Takım DNA'sı (118K)", "has_data": True, "dlh": f3_h, "dla": f3_a,
-                        "note": f"Ev {h10['matches']}m (SoT %{h10['sot_conv_rate']*100:.0f}) vs Dep {a10['matches']}m (SoT %{a10['sot_conv_rate']*100:.0f}) | 10Y Ber: %{avg_dr10:.1f}"})
+        factors.append({"id": "F3", "name": "10Y DNA + Sentetik xG + İY Payı", "has_data": True, "dlh": f3_h, "dla": f3_a,
+                        "note": f"TD-xG: {td_h_att:.2f}x{td_a_def:.2f}/{td_a_att:.2f}x{td_h_def:.2f} | Reg:{reg_h:+.2f}/{reg_a:+.2f} | İY Payı:%{match_ht_share*100:.1f} | Ber:%{avg_dr10:.1f}"})
     else:
-        factors.append({"id": "F3", "name": "10 Yıllık Takım DNA'sı (118K)", "has_data": False, "dlh": 0.0, "dla": 0.0,
+        factors.append({"id": "F3", "name": "10Y DNA + Sentetik xG + İY Payı", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "10 yıllık arşiv eşleşmesi sınırlı (nötr)"})
 
     # F4: Takım Hedefi & Lig Motivasyonu (Şampiyonluk / Avrupa / Küme Düşme)
@@ -161,21 +188,26 @@ def compute_10factor_fundamentals(
         factors.append({"id": "F5", "name": "Taraftar & İç Saha Kalesi", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Standart iç saha atmosferi"})
 
-    # F6: Hakem Profili & Kart/Penaltı Etkisi
+    # F6: v34.0 Hakem Profili — Tempo Çarpanı + Kesin Penaltı xG (0.76 xG/penaltı) & Kart Varyansı
     rname = str(ref.get("name") or "").strip()
     if rname:
         covered += 1
         ry = float(ref.get("avg_yellows") or 4.1)
         rr = float(ref.get("avg_reds") or 0.18)
         rp = float(ref.get("avg_penalties") or 0.24)
-        f6_g = round((rp - 0.24) * 0.25 - max(0.0, ry - 4.8) * 0.02, 3)
-        if rr >= 0.24 or ry >= 5.0:
+        lg_y_base = max(2.8, float(lg10.get("avg_yellows") or 4.1))
+        card_ratio = ry / lg_y_base
+        # Sert hakem oyunu durdurur -> açık oyun temposunu [0.95..1.02] bandında çarpar
+        ref_tempo_mult = round(max(0.95, min(1.02, 1.0 - (card_ratio - 1.0) * 0.06)), 4)
+        # Kesin Penaltı Beklenen Gol Katkısı: 1 penaltı ≈ 0.76 xG -> iki takıma yarı yarıya yansır
+        pen_delta = round(max(-0.08, min(0.10, (rp - 0.24) * 0.76 * 0.5)), 3)
+        if rr >= 0.22 or ry >= 4.9:
             tot_dkappa -= 2.0  # Sert hakem -> kırmızı kart & sürpriz varyansı artar!
-        tot_dlh += f6_g; tot_dla += f6_g
-        factors.append({"id": "F6", "name": "Hakem Kalitesi & Kart Profili", "has_data": True, "dlh": f6_g, "dla": f6_g,
-                        "note": f"Hakem {rname} (Sarı:{ry:.1f} Kırmızı:{rr:.2f} Pen:{rp:.2f})"})
+        tot_dlh += pen_delta; tot_dla += pen_delta
+        factors.append({"id": "F6", "name": "Hakem Tempo & Penaltı xG (0.76)", "has_data": True, "dlh": pen_delta, "dla": pen_delta,
+                        "note": f"Hakem {rname} (Sarı:{ry:.1f} Kır:{rr:.2f} Pen:{rp:.2f} | Tempo:x{ref_tempo_mult:.3f} | PenΔ:{pen_delta:+.3f})"})
     else:
-        factors.append({"id": "F6", "name": "Hakem Kalitesi & Kart Profili", "has_data": False, "dlh": 0.0, "dla": 0.0,
+        factors.append({"id": "F6", "name": "Hakem Tempo & Penaltı xG (0.76)", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Hakem henüz açıklanmadı (nötr)"})
 
     # F7: Hava Şartları & Zemin Performansı (Open-Meteo)
@@ -207,21 +239,36 @@ def compute_10factor_fundamentals(
         factors.append({"id": "F8", "name": "Fikstür Yorgunluğu & Dinlenme", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Dengeli fikstür dinlenmesi"})
 
-    # F9: Sakatlık, Eksik Kadro & Medya Krizi
+    # F9: v34.0 Sakatlık Asimetrisi (Hücum/Savunma Ayrımı + Yedek Kalitesi = 0.60) & Medya Krizi
     h_mp = float(intel.get("home_missing_value_pct") or 0.0)
     a_mp = float(intel.get("away_missing_value_pct") or 0.0)
     h_cr = float(ns.get("home_crisis_score") or 0.0)
     a_cr = float(ns.get("away_crisis_score") or 0.0)
     if h_mp >= 8.0 or a_mp >= 8.0 or h_cr >= 1.5 or a_cr >= 1.5:
         covered += 1
-        f9_h = round(-min(0.16, max(0.0, (h_mp - 6.0) * 0.004) + h_cr * 0.03), 3)
-        f9_a = round(-min(0.16, max(0.0, (a_mp - 6.0) * 0.004) + a_cr * 0.03), 3)
+        backup_q = 0.60  # Yedek oyuncu ortalama ikame kalitesi (%60)
+        h_miss_att = float(intel.get("home_missing_att_pct") or (h_mp * 0.55))
+        h_miss_def = float(intel.get("home_missing_def_pct") or (h_mp * 0.45))
+        a_miss_att = float(intel.get("away_missing_att_pct") or (a_mp * 0.55))
+        a_miss_def = float(intel.get("away_missing_def_pct") or (a_mp * 0.45))
+
+        # Eksik hücum kendi λ'sını azaltır; eksik savunma RAKİBİN λ'sını artırır!
+        h_att_m = max(0.84, 1.0 - (max(0.0, h_miss_att - 3.0) / 100.0) * (1.0 - backup_q))
+        a_att_m = max(0.84, 1.0 - (max(0.0, a_miss_att - 3.0) / 100.0) * (1.0 - backup_q))
+        h_vs_adef_m = min(1.16, 1.0 + (max(0.0, a_miss_def - 3.0) / 100.0) * (1.0 - backup_q) * 0.65)
+        a_vs_hdef_m = min(1.16, 1.0 + (max(0.0, h_miss_def - 3.0) / 100.0) * (1.0 - backup_q) * 0.65)
+        missing_mult_h = round(max(0.82, min(1.16, h_att_m * h_vs_adef_m)), 4)
+        missing_mult_a = round(max(0.82, min(1.16, a_att_m * a_vs_hdef_m)), 4)
+
+        f9_h = round(-min(0.12, h_cr * 0.03), 3)
+        f9_a = round(-min(0.12, a_cr * 0.03), 3)
+        tot_dlh += f9_h; tot_dla += f9_a
         if h_cr >= 2.0 or a_cr >= 2.0:
             tot_dkappa -= 1.5
-        factors.append({"id": "F9", "name": "Sakatlık, Eksik & Kriz", "has_data": True, "dlh": f9_h, "dla": f9_a,
-                        "note": f"Eksik Değeri: Ev %{h_mp:.0f} Dep %{a_mp:.0f} | Kriz: {h_cr:.1f}/{a_cr:.1f}"})
+        factors.append({"id": "F9", "name": "Sakatlık Asimetrisi (Yedek %60) & Kriz", "has_data": True, "dlh": f9_h, "dla": f9_a,
+                        "note": f"Eksik: Ev %{h_mp:.0f} Dep %{a_mp:.0f} (xG çarpanı x{missing_mult_h:.3f}/x{missing_mult_a:.3f}) | Kriz:{h_cr:.1f}/{a_cr:.1f}"})
     else:
-        factors.append({"id": "F9", "name": "Sakatlık, Eksik & Kriz", "has_data": False, "dlh": 0.0, "dla": 0.0,
+        factors.append({"id": "F9", "name": "Sakatlık Asimetrisi (Yedek %60) & Kriz", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Kritik kadro krizi yok"})
 
     # F10: Çok Kanallı Dış Yorumcu Konsensüsü (Telegram + Web/YouTube + Nesine Resmi Editör)
@@ -248,6 +295,10 @@ def compute_10factor_fundamentals(
         "delta_la": round(max(-0.26, min(0.26, tot_dla)), 3),
         "delta_kappa": round(max(-4.5, min(2.0, tot_dkappa)), 2),
         "delta_rho": round(max(-0.04, min(0.02, tot_drho)), 4),
+        "ref_tempo_mult": ref_tempo_mult,
+        "missing_mult_h": missing_mult_h,
+        "missing_mult_a": missing_mult_a,
+        "match_ht_share": match_ht_share,
     }
 
 
@@ -1896,6 +1947,7 @@ def quant_evaluate_match(
         mkt_probs["3.5 Alt"], _ = devig_two_way(r["3.5 Alt"], r["3.5 Üst"])
 
     lg_prof = learned.get("league_profile") or {}
+    lg10_prof = learned.get("league_10yr_profile") or {}
     h_prof = learned.get("home_profile") or {}
     a_prof = learned.get("away_profile") or {}
     h_pi = learned.get("home_pi") or {}
@@ -1903,11 +1955,21 @@ def quant_evaluate_match(
     h_ss = learned.get("home_strength") or {}
     a_ss = learned.get("away_strength") or {}
 
-    # v31.0 Lig-Bazlı Kalibreli Parametreler (Dixon-Coles rho, %42-%45 İY payı, Negatif Binom r_disp)
+    # v34.0 Lig-Bazlı MLE Dixon-Coles rho_L + 10Y Arşiv İY Gol Payı + Negatif Binom r_disp
     lg_n = int(lg_prof.get("matches_learned") or 0)
-    raw_learned_rho = float(lg_prof["dc_rho"]) if (lg_n >= 12 and lg_prof.get("dc_rho") is not None) else None
-    league_ht_share = float(lg_prof.get("ht_goal_share") if (lg_n >= 12 and lg_prof.get("ht_goal_share") is not None) else 0.438)
-    league_ht_share = max(0.42, min(0.45, league_ht_share))
+    mle_rho_10y = float(lg10_prof["mle_rho"]) if (lg10_prof.get("mle_rho") is not None and int(lg10_prof.get("matches") or 0) >= 80) else None
+    raw_live_rho = float(lg_prof["dc_rho"]) if (lg_n >= 12 and lg_prof.get("dc_rho") is not None) else None
+    if mle_rho_10y is not None and raw_live_rho is not None:
+        raw_learned_rho = 0.60 * mle_rho_10y + 0.40 * raw_live_rho
+    elif mle_rho_10y is not None:
+        raw_learned_rho = mle_rho_10y
+    else:
+        raw_learned_rho = raw_live_rho
+
+    base_ht_sh = float(lg10_prof["avg_ht_share"]) if (lg10_prof.get("avg_ht_share") is not None and int(lg10_prof.get("matches") or 0) >= 80) else (
+        float(lg_prof["ht_goal_share"]) if (lg_n >= 12 and lg_prof.get("ht_goal_share") is not None) else 0.438
+    )
+    league_ht_share = max(0.415, min(0.458, base_ht_sh))
     league_disp = float(lg_prof.get("goal_dispersion") if (lg_n >= 12 and lg_prof.get("goal_dispersion") is not None) else 12.0)
     league_disp = max(6.5, min(20.0, league_disp))
     r_nb_match = max(6.5, min(14.5, league_disp * 0.80))
@@ -2022,16 +2084,21 @@ def quant_evaluate_match(
     final_lh = max(0.32, min(3.75, w_imp * imp_lh + w_ss * ss_lh + w_dna * learned_lh + w_live * live_lh + (pi_adj_h + chem_adj_h) * parity_damp + cal_hb))
     final_la = max(0.25, min(3.45, w_imp * imp_la + w_ss * ss_la + w_dna * learned_la + w_live * live_la + (pi_adj_a + chem_adj_a) * parity_damp + cal_ab))
 
-    # v33.0 10-Faktörlü Matematiksel Temel Analiz Modülatörü (Kadro Değeri, Form, 10Y 118K DNA, Hedef, Taraftar, Hakem, Hava, Yorgunluk, Kriz, Yorumcular)
+    # v34.0 10-Faktörlü Matematiksel Temel Analiz Modülatörü (Sentetik xG + Hakem Tempo/0.76 Penaltı + Eksik Asimetrisi + Takım İY Payı)
     f10_profile = compute_10factor_fundamentals(
         home=home, away=away, league=league, intel=intel, learned=learned,
         editor_consensus=editor_consensus,
         tg_intel=intel.get("telegram_intel"),
         web_intel=intel.get("web_intel"),
     )
-    final_lh = max(0.32, min(3.75, final_lh + f10_profile["delta_lh"]))
-    final_la = max(0.25, min(3.45, final_la + f10_profile["delta_la"]))
+    _ref_tm = float(f10_profile.get("ref_tempo_mult") or 1.0)
+    _miss_mh = float(f10_profile.get("missing_mult_h") or 1.0)
+    _miss_ma = float(f10_profile.get("missing_mult_a") or 1.0)
+    final_lh = max(0.32, min(3.75, (final_lh * _ref_tm * _miss_mh) + f10_profile["delta_lh"]))
+    final_la = max(0.25, min(3.45, (final_la * _ref_tm * _miss_ma) + f10_profile["delta_la"]))
     league_disp = max(7.5, min(28.0, float(league_disp) + f10_profile["delta_kappa"]))
+    if f10_profile.get("match_ht_share"):
+        league_ht_share = round(max(0.405, min(0.465, 0.55 * league_ht_share + 0.45 * float(f10_profile["match_ht_share"]))), 4)
 
     # Lig ortalamasına ve güç paritesine kalibreli Dixon-Coles rho + Negatif Binom matrisi
     rho = get_calibrated_dc_rho(
@@ -2852,7 +2919,13 @@ def quant_evaluate_match(
         var_pen = max(0.0, (variance_profile["variance_index"] - 52.0) * 0.22)
         raw_conf = best["p_true"] + tier_adj + agree_mod + ev_mod - var_pen
         # Taraf bahislerinde (MS 1/2) futboldaki sürpriz varyansı nedeniyle kesin tavan %79!
+        # v34.0 Veri Bütünlüğü Güven Kalkanı (Düşük kapsama sahip maçlarda aşırı özgüven kilidi!)
+        cov_cnt = int(f10_profile.get("covered_count") or 0)
         side_cap = 79 if best["market"] in ("MS 1", "MS 2") else (62 if best["market"] == "MS X" else 86)
+        if cov_cnt <= 1:
+            side_cap = min(side_cap, 72)
+        elif cov_cnt <= 2:
+            side_cap = min(side_cap, 76)
         if not tier_info["coupon_eligible"]:
             confidence = int(max(35, min(68, round(raw_conf))))
         else:
