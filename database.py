@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v35.0 Marj-Düzeltmeli Elit Kupon + Dakika/Sertlik/Hava DNA + Basketbol — PC=Telefon=Bulut"
+REEF_VERSION = "Reef Harness v36.0 8-Kanal Veri Madenciliği & FTS5 Bilgi Ağı + Deep DNA + Basketbol — PC=Telefon=Bulut"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -878,6 +878,88 @@ def _init_db_impl():
     )""")
     _ensure_column(c, "simulation_logs", "timeline_mined", "INTEGER DEFAULT 0")
     _ensure_column(c, "simulation_logs", "weather_cat", "TEXT DEFAULT ''")
+
+    # v36.0 8-Kanal Otonom Futbol & Basketbol Veri Madenciliği ve Bilgi Ağı (FTS5 Destekli)
+    c.execute("""CREATE TABLE IF NOT EXISTS mined_knowledge_corpus (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        content_hash TEXT UNIQUE NOT NULL,
+        sport TEXT DEFAULT 'FOOTBALL',
+        channel TEXT DEFAULT 'GOOGLE_WEB',
+        source_key TEXT DEFAULT '',
+        source_name TEXT DEFAULT '',
+        lang TEXT DEFAULT 'tr',
+        title TEXT DEFAULT '',
+        summary TEXT DEFAULT '',
+        body_excerpt TEXT DEFAULT '',
+        url TEXT DEFAULT '',
+        published_at TEXT DEFAULT '',
+        signal_type TEXT DEFAULT 'GENERAL_INTEL',
+        sentiment REAL DEFAULT 0.0,
+        quality_score REAL DEFAULT 50.0,
+        entities_json TEXT DEFAULT '[]',
+        tactical_tags_json TEXT DEFAULT '[]',
+        extracted_market TEXT DEFAULT '',
+        mined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_mkc_sport_ch ON mined_knowledge_corpus(sport, channel)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_mkc_sig ON mined_knowledge_corpus(signal_type, quality_score)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_mkc_mined_at ON mined_knowledge_corpus(mined_at)")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS mined_team_signals (
+        team_key TEXT NOT NULL,
+        sport TEXT NOT NULL DEFAULT 'FOOTBALL',
+        team_name TEXT DEFAULT '',
+        injury_att_score REAL DEFAULT 0.0,
+        injury_def_score REAL DEFAULT 0.0,
+        injury_gk_flag INTEGER DEFAULT 0,
+        injury_return_score REAL DEFAULT 0.0,
+        rotation_risk REAL DEFAULT 0.0,
+        new_coach_flag INTEGER DEFAULT 0,
+        crisis_score REAL DEFAULT 0.0,
+        surge_score REAL DEFAULT 0.0,
+        press_score REAL DEFAULT 0.0,
+        low_block_score REAL DEFAULT 0.0,
+        referee_heat REAL DEFAULT 0.0,
+        mention_count_72h INTEGER DEFAULT 0,
+        avg_sentiment REAL DEFAULT 0.0,
+        top_pick_market TEXT DEFAULT '',
+        top_pick_votes INTEGER DEFAULT 0,
+        top_headline TEXT DEFAULT '',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (team_key, sport)
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS miner_source_registry (
+        source_key TEXT PRIMARY KEY,
+        source_name TEXT DEFAULT '',
+        channel TEXT DEFAULT 'GOOGLE_WEB',
+        sport TEXT DEFAULT 'FOOTBALL',
+        lang TEXT DEFAULT 'tr',
+        url TEXT DEFAULT '',
+        trust_weight REAL DEFAULT 1.0,
+        total_mined INTEGER DEFAULT 0,
+        high_signal_cnt INTEGER DEFAULT 0,
+        last_status TEXT DEFAULT 'PENDING',
+        last_items INTEGER DEFAULT 0,
+        last_elapsed_ms INTEGER DEFAULT 0,
+        last_error TEXT DEFAULT '',
+        last_polled_at TEXT DEFAULT ''
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS miner_custom_queries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        query_text TEXT UNIQUE NOT NULL,
+        sport TEXT DEFAULT 'BOTH',
+        is_active INTEGER DEFAULT 1,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+
+    try:
+        c.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS mined_knowledge_fts USING fts5(
+            corpus_id UNINDEXED, title, summary, body_excerpt, tags, entities
+        )""")
+    except Exception:
+        pass
 
     # v23.0 Simülasyon Maç Sonu Otopsi Kaydı ve Tekrarlayan Hata Örüntüleri
     c.execute("""CREATE TABLE IF NOT EXISTS sim_autopsy_log (
