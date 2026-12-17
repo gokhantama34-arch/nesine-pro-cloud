@@ -131,6 +131,11 @@ VERIFIED_WEB_FEEDS = [
     ("tr_referee_general", "Futbol Hakem Atamaları & Analiz", "REFEREE_PULSE", "tr", "https://news.google.com/rss/search?q=hakem+futbol+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
     ("tactics_yt_tr_global", "Taktik YouTube (Orta Çizgi/Taktik Mania/Socrates/Tifo)", "TACTICS", "tr", "https://news.google.com/rss/search?q=site:youtube.com+(Orta+Cizgi+OR+Taktik+Mania+OR+Socrates+Dergi+OR+Tifo+Football+OR+Coaches+Voice)+(analiz+OR+taktik+OR+tactics)+when:14d&hl=tr&gl=TR&ceid=TR:tr"),
     ("transfermarkt_tr_pulse", "Transfermarkt TR Sakatlık, Kadro & Hakem", "ANALYTICS_INJURY", "tr", "https://news.google.com/rss/search?q=site:transfermarkt.com.tr+(sakat+OR+cezali+OR+hakem+OR+kadro+OR+piyasa)+when:7d&hl=tr&gl=TR&ceid=TR:tr"),
+    # v35.0 Canlı Basketbol Medyası, Sakatlık & Analiz (EuroLeague, NBA, BSL — Canlı HTTP 200 Doğrulanmış)
+    ("bk_eurohoops_tr", "Eurohoops TR / BasketFaul / Mackolik Basket", "BASKETBALL", "tr", "https://news.google.com/rss/search?q=(site:eurohoops.net/tr+OR+site:basketfaul.com.tr+OR+site:mackolik.com/basketbol)+(EuroLeague+OR+NBA+OR+BSL+OR+Fenerbahce+OR+Efes)+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
+    ("bk_nba_el_inj", "NBA & EuroLeague Injury / Preview RSS", "BASKETBALL", "en", "https://news.google.com/rss/search?q=(NBA+OR+EuroLeague)+(injury+report+OR+ruled+out+OR+preview+OR+prediction)+when:2d&hl=en-US&gl=US&ceid=US:en"),
+    ("bk_tr_news", "TR Basketbol (EuroLeague/NBA/BSL) Analiz", "BASKETBALL", "tr", "https://news.google.com/rss/search?q=(EuroLeague+OR+NBA+OR+Basketbol+Super+Ligi)+(sakat+OR+kadro+OR+analiz+OR+tahmin)+when:3d&hl=tr&gl=TR&ceid=TR:tr"),
+    ("bk_espn_nba", "ESPN NBA News RSS", "BASKETBALL", "en", "https://www.espn.com/espn/rss/nba/news"),
 ]
 
 _NOISE_KEYWORDS = (
@@ -368,6 +373,9 @@ def _classify_and_match_item(item: dict, ext_idx: dict) -> list:
     title_fl = _fold_tr(title)
 
     # 1) Futbol dışı / transfer dedikodusu / tamamlanmış maç skoru özeti filtresi
+    src_cat_pre = item.get("source_category") or "MEDIA_RSS"
+    if src_cat_pre == "BASKETBALL":
+        return []
     if any(nk in fl for nk in _NOISE_KEYWORDS):
         return []
     if any(pk in title_fl for pk in _POSTMATCH_RECAP_KEYWORDS):
@@ -1387,3 +1395,30 @@ def compare_external_pundit_text(raw_text: str, bulletin_matches: list) -> dict:
         "aligned_count": sum(1 for x in comparisons if x["aligned"]),
         "comparisons": comparisons,
     }
+
+
+def get_basketball_news_index() -> list:
+    """v35.0 Canlı 4 basketbol RSS akışını paralel okuyup (10 dk bellek önbellekli) döndürür."""
+    now_ts = time.time()
+    cache = getattr(get_basketball_news_index, "_cache", None)
+    if cache and (now_ts - cache[0]) < 600:
+        return cache[1]
+    bk_feeds = [f for f in VERIFIED_WEB_FEEDS if f[2] == "BASKETBALL"]
+    if not bk_feeds:
+        return []
+    out = []
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for res in ex.map(_fetch_single_rss_feed, bk_feeds):
+                for it in (res.get("items") or [])[:25]:
+                    t = str(it.get("title") or "").strip()
+                    if t:
+                        out.append({
+                            "title": f"[{it.get('source_name','')}] {t}",
+                            "fold": _fold_tr(t),
+                            "url": it.get("url") or "",
+                        })
+    except Exception:
+        pass
+    get_basketball_news_index._cache = (now_ts, out)
+    return out
