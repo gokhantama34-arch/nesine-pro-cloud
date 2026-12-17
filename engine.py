@@ -1306,8 +1306,14 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
                 with ThreadPoolExecutor(max_workers=10) as ex_sr:
                     sr_bundles = list(ex_sr.map(fetch_sportradar_match_bundle, miss_today))
                 for srb in sr_bundles:
-                    if isinstance(srb, dict) and srb.get("referee"):
-                        upsert_referee_profile_from_sr(srb["referee"])
+                    if isinstance(srb, dict):
+                        if srb.get("referee"):
+                            upsert_referee_profile_from_sr(srb["referee"])
+                        try:
+                            from learning_engine import upsert_team_deep_dna_from_sr
+                            upsert_team_deep_dna_from_sr(srb)
+                        except Exception:
+                            pass
             except Exception:
                 pass
 
@@ -1339,6 +1345,11 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
             em_res = rebuild_error_memory(conn)
             ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
             try:
+                from learning_engine import cleanup_duplicate_predictions
+                cleanup_duplicate_predictions(conn)
+            except Exception:
+                pass
+            try:
                 recalc_stats(conn)
             except Exception:
                 pass
@@ -1346,6 +1357,20 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
             conn.close()
         except Exception as e_cyc:
             print(f"[AUTOPSY_POST_ERR] {e_cyc}")
+
+        # v35.0 Biten elit maçların 6-blok gol/kart-sertlik timeline + hava hafızası madenciliği
+        try:
+            from learning_engine import mine_recent_finished_timelines
+            mine_recent_finished_timelines(max_matches=25)
+        except Exception:
+            pass
+
+        # v35.0 Canlı Basketbol (EuroLeague/NBA/BSL) 7/24 öğrenme kaydı
+        try:
+            from basketball_engine import generate_basketball_coupons
+            generate_basketball_coupons(save_logs=True)
+        except Exception:
+            pass
 
         try:
             from learning_engine import refresh_learning_snapshot
@@ -2725,7 +2750,7 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
                     and "&" not in c["market"]
                     and not c.get("error_blocked")
                     and float(c.get("p_true") or 0.0) >= 62.0
-                    and float(c.get("ev_pct") or -99.0) >= 0.0
+                    and float(c.get("ev_pct") or -99.0) >= (-12.0 if float(quant.get("overround_1x2_pct") or 0) > 12.0 else 0.0)
                 ]
                 alt_candidates.sort(key=lambda x: (x["p_true"], x["ev_pct"]), reverse=True)
                 if alt_candidates:
@@ -2809,6 +2834,7 @@ def analyze_match(m, extra_params=None, veto_map=None, use_live=False, live_ctx=
         "devig_1x2": quant["devig_1x2"],
         "calibrated_1x2": quant.get("calibrated_1x2") or quant["devig_1x2"],
         "dc_top_scores": quant["dc_top_scores"],
+        "best_pick": best_q,
         "safe_pick": quant["safe_pick"],
         "goal_pick": quant["goal_pick"],
         "value_pick": quant["value_pick"],
@@ -3036,7 +3062,7 @@ def _match_in_date_scope(m: dict, date_scope: str, now_dt: datetime.datetime) ->
         return m_iso in (today_iso, tomorrow_iso)
 
 
-def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", include_surprise=True, surprise_only=False):
+def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", include_surprise=False, surprise_only=False):
     """
     Reef Harness v14.0 Quant-Pro — Sade, Kademeli & Yüksek İsabetli Kupon Mimarisi:
     - Alt lig, Kupa, Hazırlık, Playoff ve B/U21 takımları %100 elenir.
@@ -3135,6 +3161,12 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                     sr_b = fetch_sportradar_match_bundle(brid_f)
                 except Exception:
                     sr_b = None
+            if isinstance(sr_b, dict):
+                try:
+                    from learning_engine import upsert_team_deep_dna_from_sr
+                    upsert_team_deep_dna_from_sr(sr_b, home_fallback=m_obj.get("home", ""), away_fallback=m_obj.get("away", ""))
+                except Exception:
+                    pass
             try:
                 wx_nw = fetch_live_weather_and_news_for_match(
                     m_obj.get("home", ""),
@@ -3264,31 +3296,32 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         bulletin_overround_pct = 0.0
 
     high_margin_bulletin = bulletin_overround_pct > 12.0
-    k1_min_ev = -4.5 if high_margin_bulletin else 1.5
-    k1_min_p_true = 68.0 if high_margin_bulletin else 62.0
+    # v35.0 GERÇEK MARJ-BAĞIL EV EŞİĞİ:
+    # Nesine canlı bülteni medyan %24.7 kasa marjı (overround) taşıdığı için sabit EV >= -4.5
+    # tüm normal maçları eliyor ve sadece 560x piyangoyu (Kupon 5) bırakıyordu!
+    # Artık dinamik eşik bülten marjının %52'sine göre ayarlanır + adil piyasa üstünlüğü (edge_pp) ölçülür!
+    k1_min_ev = max(-13.5, round(-(bulletin_overround_pct * 0.52), 1)) if high_margin_bulletin else 0.5
+    k1_min_p_true = 60.0
+    k1_min_edge_pp = -2.5
 
     SAFE_PICK_MIN_P_TRUE = {
-        "ÇŞ 1X": 74.0,
-        "3.5 Alt": 74.0,
+        "ÇŞ 1X": 71.0,
+        "3.5 Alt": 73.0,
         "ÇŞ X2": 70.0,
-        "MS 1": 62.0,
-        "MS 2": 62.0,
-        "2.5 Üst": 62.0,
-        "2.5 Alt": 62.0,
-        "KG Var": 62.0,
+        "MS 1": 60.0,
+        "MS 2": 58.0,
+        "2.5 Üst": 58.0,
+        "2.5 Alt": 58.0,
+        "KG Var": 58.0,
     }
     SAFE_PRIORITY_MARKETS = tuple(SAFE_PICK_MIN_P_TRUE.keys())
 
-    def _safe_market_min_p(mkt_name: str, base_floor: float = 62.0) -> float:
+    def _safe_market_min_p(mkt_name: str, base_floor: float = 58.0) -> float:
         return max(float(base_floor), float(SAFE_PICK_MIN_P_TRUE.get(str(mkt_name or ""), base_floor)))
 
     def _safe_market_min_odd(mkt_name: str) -> float:
         m_s = str(mkt_name or "")
-        if m_s == "3.5 Alt":
-            return 1.38
-        if m_s in ("ÇŞ 1X", "ÇŞ X2", "2.5 Üst", "2.5 Alt", "KG Var", "KG Yok"):
-            return 1.32
-        return 1.28
+        return {"ÇŞ 1X": 1.24, "ÇŞ X2": 1.22, "3.5 Alt": 1.26, "MS 1": 1.32, "MS 2": 1.28, "2.5 Üst": 1.28, "2.5 Alt": 1.28, "KG Var": 1.28, "KG Yok": 1.32}.get(m_s, 1.28)
 
     banko_pool = []
     for m in qualified:
@@ -3330,7 +3363,8 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 continue
             req_p_k1 = _safe_market_min_p(mkt_k1, k1_min_p_true)
             req_od_k1 = _safe_market_min_odd(mkt_k1)
-            if req_od_k1 <= od_k1 <= 2.15 and pt_k1 >= req_p_k1 and ev_k1 >= k1_min_ev:
+            edge_k1 = float(cand.get("edge_pp") if cand.get("edge_pp") is not None else (pt_k1 - float(cand.get("p_mkt") or pt_k1)))
+            if req_od_k1 <= od_k1 <= 2.30 and pt_k1 >= req_p_k1 and ev_k1 >= k1_min_ev and edge_k1 >= k1_min_edge_pp:
                 chosen_k1 = cand
                 break
         if chosen_k1 is not None:
@@ -3348,15 +3382,18 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         reverse=True,
     )
 
-    c1_legs = _build_clean_coupon(banko_pool, min_legs=1, max_legs=2, min_target_odd=1.80, max_target_odd=3.80, global_used=global_used_codes)
+    c1_legs = _build_clean_coupon(banko_pool, min_legs=2, max_legs=2, min_target_odd=1.60, max_target_odd=4.20, global_used=global_used_codes)
+    if len(c1_legs) == 0 and len(banko_pool) >= 1:
+        c1_legs = [banko_pool[0]]
+        global_used_codes.add(banko_pool[0][0]["code"])
     if len(c1_legs) >= 1:
         _c1_jp = 1.0
         for _, _lp in c1_legs:
             _c1_jp *= max(0.05, float(_lp.get("p_true") or 65.0) / 100.0)
         _k1_mode_lbl = (
-            f"Marj-Düzeltmeli EV ≥ -%4.5 [Bülten Marjı %{bulletin_overround_pct:.1f}] • Ortak Tutma: %{_c1_jp*100:.1f}"
+            f"Marj-Bağıl EV ≥ {k1_min_ev:+.1f}% [Nesine Marjı %{bulletin_overround_pct:.1f}] • Ortak Tutma: %{_c1_jp*100:.1f}"
             if high_margin_bulletin
-            else f"Sıfır Negatif EV ≥ +%1.5 [Bülten Marjı %{bulletin_overround_pct:.1f}] • Ortak Tutma: %{_c1_jp*100:.1f}"
+            else f"Sıfır Negatif EV ≥ +%0.5 [Bülten Marjı %{bulletin_overround_pct:.1f}] • Ortak Tutma: %{_c1_jp*100:.1f}"
         )
         planned_coupons.append((
             1,
@@ -3393,7 +3430,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             cmk = str(cand_p.get("market") or "")
             req_p_ed = _safe_market_min_p(cmk, 60.0)
             req_od_ed = _safe_market_min_odd(cmk)
-            ev_floor_2 = -4.5 if high_margin_bulletin else 0.0
+            ev_floor_2 = k1_min_ev if high_margin_bulletin else 0.0
             if (
                 cmk in pundit_mkts
                 and not cand_p.get("error_blocked")
@@ -3436,7 +3473,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 cand_list_2.append(qs["safe_pick"])
             if isinstance(qs.get("goal_pick"), dict) and not is_banned_sim_market(qs["goal_pick"].get("market")) and qs["goal_pick"] not in cand_list_2:
                 cand_list_2.append(qs["goal_pick"])
-            ev_floor_2 = -4.5 if high_margin_bulletin else 0.0
+            ev_floor_2 = k1_min_ev if high_margin_bulletin else 0.0
             for gp in cand_list_2:
                 gp_mkt = str((gp or {}).get("market") or "")
                 req_p_2 = _safe_market_min_p(gp_mkt, 62.0)
@@ -3490,7 +3527,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             and not str(vp.get("market") or "").startswith("PAS GEÇ")
             and 1.40 <= float(vp["odd"]) <= 2.35
             and vp.get("p_true", 0) >= 58.0
-            and float(vp.get("ev_pct") or -99.0) >= (-4.5 if high_margin_bulletin else 0.0)
+            and float(vp.get("ev_pct") or -99.0) >= (k1_min_ev if high_margin_bulletin else 0.0)
             and not vp.get("error_blocked")
             and not _is_empirical_trap(vp)
             and not _is_weather_bad_for_pick(m, vp)
@@ -3516,8 +3553,8 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             c3_legs,
         ))
 
-    # --- KUPON 4: SİGORTALI SİSTEM 3,4 KUPONU (Yalnızca bültende >= 8 uygun elit maç varsa üretilir!) ---
-    if len(qualified) >= 8:
+    # --- KUPON 4: SİGORTALI SİSTEM 3,4 KUPONU (Yalnızca bültende >= 6 uygun elit maç varsa üretilir!) ---
+    if len(qualified) >= 6:
         sys_pool = []
         for m in qualified:
             if m["code"] in global_used_codes and len(qualified) >= 12:
@@ -3569,14 +3606,14 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 c4_legs,
             ))
 
-    # --- KUPON 5: v22.0 SÜRPRİZ MEGA VURGUN (EN AZ 4 MAÇ & TOPLAM ORAN >= 260.0! • SİSTEM 2, 3, 4 KORUMALI) ---
+    # --- KUPON 5 (v35.0): OPSİYONEL SÜRPRİZ SİSTEM 2,3,4 (YALNIZCA ELİT LİGLER • VETO & İY/MS X/1 YASAK • 25x-150x!) ---
     if include_surprise or surprise_only:
         import itertools
-        TARGET_SURPRISE_ODD = 260.0
-        MIN_SURPRISE_LEGS = 4
+        TARGET_SURPRISE_ODD = 25.0
+        MIN_SURPRISE_LEGS = 3
 
         mega_entries = []  # list of (m_obj, pick_dict, sort_score)
-        non_veto_all = [m for m in all_matches if not m["analysis"].get("is_veto")]
+        non_veto_all = [m for m in all_matches if m.get("is_elite") and not m["analysis"].get("is_veto")]
         for m in non_veto_all:
             qs = (m["analysis"].get("intelligence") or {}).get("quant_summary") or {}
             mpicks = [
@@ -3634,29 +3671,33 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
             if len(search_nodes) >= 24:
                 break
 
-        for combo in itertools.combinations(search_nodes, 4):
+        for combo in itertools.combinations(search_nodes, 3):
             codes = {x[0]["code"] for x in combo}
-            if len(codes) < 4:
+            if len(codes) < 3:
                 continue
             tot_o = 1.0
             joint_p = 1.0
             lgs = {}
             elite_cnt = 0
             reuse_cnt = 0
+            has_extreme = False
             for m_obj, pk, _ in combo:
-                tot_o *= float(pk["odd"])
-                joint_p *= max(0.005, float(pk["p_true"]) / 100.0)
+                od_c = float(pk["odd"])
+                if od_c > 8.50:
+                    has_extreme = True
+                tot_o *= od_c
+                joint_p *= max(0.01, float(pk["p_true"]) / 100.0)
                 lg = m_obj["league"]
                 lgs[lg] = lgs.get(lg, 0) + 1
                 if m_obj.get("is_elite"):
                     elite_cnt += 1
                 if m_obj["code"] in global_used_codes:
                     reuse_cnt += 1
-            if tot_o < TARGET_SURPRISE_ODD:
+            if has_extreme or tot_o < TARGET_SURPRISE_ODD or tot_o > 160.0:
                 continue
             if max(lgs.values()) > 2:
                 continue
-            sweet_mult = 1.0 if tot_o <= 1200.0 else (0.75 if tot_o <= 3000.0 else 0.45)
+            sweet_mult = 1.0 if tot_o <= 75.0 else 0.80
             tg_conf_legs = 0
             for m_obj, pk, _ in combo:
                 tgi = m_obj["analysis"].get("telegram_intel") or {}
@@ -3717,8 +3758,8 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 c5_tot *= float(p_d["odd"])
             surprise_tuple = (
                 5,
-                f"🔥 KUPON 5: SÜRPRİZ MEGA VURGUN ({len(c5_legs)} MAÇ • {c5_tot:.0f}+ ORAN)",
-                f"Sistem 2, 3, 4 ({len(c5_legs)} Maç • 260+ Oran — 2/4 veya 3/4 Tutta da Kazanç Kalkanı)",
+                f"🔥 KUPON 5: ELİT SÜRPRİZ SİSTEM ({len(c5_legs)} MAÇ • {c5_tot:.1f} ORAN)",
+                f"Sistem 2, 3, 4 ({len(c5_legs)} Maç • Yalnızca Elit Ligler • VETO & İY/MS X/1 Yasak)",
                 c5_legs,
             )
             if surprise_only:
@@ -3931,7 +3972,7 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
 _DRAW_TOP10_CACHE = {}
 
 
-def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=False, top_n=10, use_cache=True):
+def generate_top10_draw_coupon(date_scope="ALL", elite_only=True, save_to_db=False, top_n=10, use_cache=True):
     """
     v30.1 Önbellekli giriş noktası: Aynı kapsam/filtre için 4 dakika içinde yapılan tekrar istekler
     anında döner (telefonda 30+ sn bekleme ve bağlantı kopması önlenir).
@@ -3948,7 +3989,7 @@ def generate_top10_draw_coupon(date_scope="ALL", elite_only=False, save_to_db=Fa
     return res
 
 
-def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=False, save_to_db=False, top_n=10):
+def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=True, save_to_db=False, top_n=10):
     """
     v30.0 Olasılık Sıralı 10 Maçlık Beraberlik (MS X) Kuponu Üreticisi:
     - 3Y (19.725 maç) Walk-Forward doğrulamalı `compute_draw_quantum_score` ile canlı bültendeki
@@ -3987,6 +4028,8 @@ def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=False, save_to
             if elite_only and not m.get("is_elite"):
                 continue
             an = m.get("analysis") or {}
+            if an.get("is_veto"):
+                continue
             odds = an.get("odds_summary") or {}
             r_m = m.get("rates") or {}
             try:
@@ -4326,7 +4369,14 @@ def save_custom_draw_coupon(matches_list: list, title: str = "", system_type: st
     now_lock_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     ts_tag = int(time.time())
     for idx, it in enumerate(clean_items, 1):
-        mid = f"{it['match_date']}_{it['code']}_X{coupon_id}_{idx}_{ts_tag % 1000}"
+        # v35.0 Deterministik match_id: aynı gün aynı maç+tahmin 7 kez mükerrer kaydedilmez!
+        mid = f"{it['match_date']}_{it['code']}_X"
+        c.execute("""SELECT 1 FROM predictions
+            WHERE match_date=? AND LOWER(TRIM(home_team))=LOWER(TRIM(?))
+              AND LOWER(TRIM(away_team))=LOWER(TRIM(?)) AND LOWER(TRIM(prediction))=LOWER(TRIM(?)) LIMIT 1""",
+            (it["match_date"], it["home"], it["away"], it["prediction"]))
+        if c.fetchone():
+            continue
         c.execute("""INSERT OR IGNORE INTO predictions
             (match_id, brid, league, home_team, away_team, match_date, prediction, odds,
              rule_id, rule_desc, market_count, coupon_type, confidence, status,
