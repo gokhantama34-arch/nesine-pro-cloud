@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v34.0 Sentetik xG + MLE Rho/Xi + Takım İY Payı + Hakem/Forum/Kalibrasyon — PC=Telefon=Bulut"
+REEF_VERSION = "Reef Harness v35.0 Marj-Düzeltmeli Elit Kupon + Dakika/Sertlik/Hava DNA + Basketbol — PC=Telefon=Bulut"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -795,6 +795,89 @@ def _init_db_impl():
         ("avg_ht_share", "REAL DEFAULT 0.438"),
     ):
         _ensure_column(c, "league_10yr_profile", col_nm, col_def)
+
+    # v35.0 Derin Takım Dakika/Sertlik/Taktik/Fizik DNA'sı (Sportradar 6-Blok Gol & Kart Isısı + Özgün Son-10 Ev/Dep)
+    c.execute("""CREATE TABLE IF NOT EXISTS team_deep_dna (
+        team_key TEXT PRIMARY KEY,
+        team_name TEXT,
+        sr_uid INTEGER DEFAULT 0,
+        goals_scored_min_json TEXT DEFAULT '[0,0,0,0,0,0]',
+        goals_conceded_min_json TEXT DEFAULT '[0,0,0,0,0,0]',
+        cards_heat_min_json TEXT DEFAULT '[0,0,0,0,0,0]',
+        timeline_matches INTEGER DEFAULT 0,
+        last10_all_gf REAL DEFAULT 0.0,
+        last10_all_ga REAL DEFAULT 0.0,
+        last10_all_ppg REAL DEFAULT 0.0,
+        last10_home_gf REAL DEFAULT 0.0,
+        last10_home_ga REAL DEFAULT 0.0,
+        last10_home_ppg REAL DEFAULT 0.0,
+        last10_home_n INTEGER DEFAULT 0,
+        last10_away_gf REAL DEFAULT 0.0,
+        last10_away_ga REAL DEFAULT 0.0,
+        last10_away_ppg REAL DEFAULT 0.0,
+        last10_away_n INTEGER DEFAULT 0,
+        shots_on_goal_pg REAL DEFAULT 0.0,
+        shots_off_goal_pg REAL DEFAULT 0.0,
+        shots_blocked_pg REAL DEFAULT 0.0,
+        woodwork_pg REAL DEFAULT 0.0,
+        possession_pct REAL DEFAULT 50.0,
+        corners_pg REAL DEFAULT 0.0,
+        freekicks_pg REAL DEFAULT 0.0,
+        yellows_pg REAL DEFAULT 0.0,
+        reds_pg REAL DEFAULT 0.0,
+        clean_sheet_pct REAL DEFAULT 0.0,
+        failed_to_score_pct REAL DEFAULT 0.0,
+        pen_scored INTEGER DEFAULT 0,
+        pen_missed INTEGER DEFAULT 0,
+        min_per_goal_scored REAL DEFAULT 0.0,
+        min_per_goal_conceded REAL DEFAULT 0.0,
+        first_goal_rate REAL DEFAULT 50.0,
+        last_goal_76_90_rate REAL DEFAULT 22.0,
+        comeback_rate REAL DEFAULT 14.0,
+        spirit_index REAL DEFAULT 50.0,
+        avg_height_cm REAL DEFAULT 181.0,
+        avg_age REAL DEFAULT 25.5,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+
+    # v35.0 Takım Bazlı Hava Durumu Performans Hafızası (CLEAR / CLOUDY / RAIN / FOG / STORM_SNOW)
+    c.execute("""CREATE TABLE IF NOT EXISTS team_weather_perf (
+        team_key TEXT NOT NULL,
+        weather_cat TEXT NOT NULL,
+        matches INTEGER DEFAULT 0,
+        wins INTEGER DEFAULT 0,
+        draws INTEGER DEFAULT 0,
+        losses INTEGER DEFAULT 0,
+        gf INTEGER DEFAULT 0,
+        ga INTEGER DEFAULT 0,
+        o25_cnt INTEGER DEFAULT 0,
+        btts_cnt INTEGER DEFAULT 0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (team_key, weather_cat)
+    )""")
+
+    # v35.0 Basketbol 7/24 Tahmin & Öğrenme Kayıtları (EuroLeague, NBA, BSL, EuroCup vb.)
+    c.execute("""CREATE TABLE IF NOT EXISTS basketball_logs (
+        match_key TEXT PRIMARY KEY,
+        brid TEXT DEFAULT '',
+        match_date TEXT DEFAULT '',
+        league TEXT DEFAULT '',
+        home_team TEXT DEFAULT '',
+        away_team TEXT DEFAULT '',
+        pick_market TEXT DEFAULT '',
+        pick_odd REAL DEFAULT 0.0,
+        p_true REAL DEFAULT 0.0,
+        p_mkt REAL DEFAULT 0.0,
+        proj_home REAL DEFAULT 0.0,
+        proj_away REAL DEFAULT 0.0,
+        status TEXT DEFAULT 'PENDING',
+        actual_score TEXT DEFAULT '',
+        won INTEGER,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        verified_at TIMESTAMP
+    )""")
+    _ensure_column(c, "simulation_logs", "timeline_mined", "INTEGER DEFAULT 0")
+    _ensure_column(c, "simulation_logs", "weather_cat", "TEXT DEFAULT ''")
 
     # v23.0 Simülasyon Maç Sonu Otopsi Kaydı ve Tekrarlayan Hata Örüntüleri
     c.execute("""CREATE TABLE IF NOT EXISTS sim_autopsy_log (
