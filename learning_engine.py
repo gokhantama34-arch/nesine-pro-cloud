@@ -1649,6 +1649,29 @@ def refresh_learning_snapshot():
     except Exception:
         pass
 
+    deep_dna = {}
+    try:
+        c.execute("SELECT * FROM team_deep_dna")
+        for r in c.fetchall():
+            d = dict(r)
+            for jk in ("goals_scored_min_json", "goals_conceded_min_json", "cards_heat_min_json"):
+                try:
+                    d[jk.replace("_json", "")] = json.loads(d.get(jk) or "[0,0,0,0,0,0]")
+                except Exception:
+                    d[jk.replace("_json", "")] = [0, 0, 0, 0, 0, 0]
+            deep_dna[d["team_key"]] = d
+    except Exception:
+        pass
+
+    wx_perf = {}
+    try:
+        c.execute("SELECT * FROM team_weather_perf")
+        for r in c.fetchall():
+            d = dict(r)
+            wx_perf.setdefault(d["team_key"], {})[d["weather_cat"]] = d
+    except Exception:
+        pass
+
     hist_corpus = int(sys_meta.get("historical_corpus_matches") or 0)
     cloud_learned = int(sys_meta.get("cloud_learned_matches_total") or 0)
     conn.close()
@@ -1670,6 +1693,8 @@ def refresh_learning_snapshot():
         _MEMORY_SNAPSHOT["team_10yr"] = team_10yr
         _MEMORY_SNAPSHOT["league_10yr"] = league_10yr
         _MEMORY_SNAPSHOT["referee_profiles"] = ref_profs
+        _MEMORY_SNAPSHOT["team_deep_dna"] = deep_dna
+        _MEMORY_SNAPSHOT["team_weather_perf"] = wx_perf
         _MEMORY_SNAPSHOT["system_meta"] = sys_meta
         _MEMORY_SNAPSHOT["last_cycle_report"]["total_learned_matches"] = max(tot_learned, hist_corpus, cloud_learned)
         _MEMORY_SNAPSHOT["last_cycle_report"]["historical_corpus_matches"] = hist_corpus
@@ -1772,9 +1797,20 @@ def get_learned_insights_for_match(league: str, home: str, away: str):
     l10_map = _MEMORY_SNAPSHOT.get("league_10yr") or {}
     lg_10yr = _match_league_10yr_profile(league, l10_map)
 
+    dd_map = _MEMORY_SNAPSHOT.get("team_deep_dna") or {}
+    wx_map = _MEMORY_SNAPSHOT.get("team_weather_perf") or {}
+    h_deep = dd_map.get(hkey_raw)
+    a_deep = dd_map.get(akey_raw)
+    h_wxp = wx_map.get(hkey_raw) or {}
+    a_wxp = wx_map.get(akey_raw) or {}
+
     return {
         "league_profile": lg_prof,
         "league_10yr_profile": lg_10yr,
+        "home_deep_dna": h_deep,
+        "away_deep_dna": a_deep,
+        "home_weather_perf": h_wxp,
+        "away_weather_perf": a_wxp,
         "league_rich": lg_rich,
         "home_profile": h_prof,
         "away_profile": a_prof,
@@ -2822,6 +2858,27 @@ def rebuild_error_memory(conn=None) -> dict:
             0.0, 0.0, pen, is_blk, note
         ))
 
+    # v35.0 Gerçek Son-30-Gün Kupon ROI Otomatik Pazar Kilidi (Örn: İY/MS X/1 0/11 = -%100 ROI -> KİLİT!)
+    cut_30 = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+    pred_mkt_roi = {}
+    try:
+        for pr in c.execute("""
+            SELECT prediction, odds, status
+            FROM predictions
+            WHERE match_date >= ? AND status IN ('WON', 'LOST') AND odds IS NOT NULL AND odds > 1.01
+        """, (cut_30,)).fetchall():
+            pm = str(pr["prediction"] or "").strip()
+            if not pm:
+                continue
+            st = pred_mkt_roi.setdefault(pm, [0, 0, 0.0])
+            st[0] += 1
+            if pr["status"] == "WON":
+                st[1] += 1
+                st[2] += float(pr["odds"])
+    except Exception:
+        pred_mkt_roi = {}
+
+    written_global_mkts = set()
     for mkt, v in gl_mkt.items():
         n_raw, h_raw, w_sum, w_hits, w_exp = v
         if n_raw < 8:
@@ -2830,10 +2887,31 @@ def rebuild_error_memory(conn=None) -> dict:
         exp_pct = round((w_exp / max(1e-6, w_sum)) * 100.0, 1)
         gap = round(hr_w - exp_pct, 1)
         pen = round(max(-0.08, min(0.03, (hr_w - exp_pct) * 0.0025)), 4)
+        is_blk = 0
+        note = f"Global '{mkt}' son trend %{hr_w:.1f} vs beklenen %{exp_pct:.1f}"
+        pm_st = pred_mkt_roi.get(mkt)
+        if pm_st and pm_st[0] >= 8:
+            roi_p = (pm_st[2] - pm_st[0]) / pm_st[0] * 100.0
+            if roi_p <= -45.0:
+                is_blk = 1
+                pen = -0.18
+                note = f"⛔ OTOMATİK KİLİT: '{mkt}' son 30 gün kuponlarda {pm_st[1]}/{pm_st[0]} (ROI {roi_p:.1f}%)!"
         rows_to_write.append((
             "MARKET_GLOBAL", mkt, n_raw, h_raw, round(hr_w, 1), exp_pct, gap,
-            0.0, 0.0, pen, 0, f"Global '{mkt}' son trend %{hr_w:.1f} vs beklenen %{exp_pct:.1f}"
+            0.0, 0.0, pen, is_blk, note
         ))
+        written_global_mkts.add(mkt)
+
+    for mkt, pm_st in pred_mkt_roi.items():
+        if mkt in written_global_mkts or pm_st[0] < 8:
+            continue
+        roi_p = (pm_st[2] - pm_st[0]) / pm_st[0] * 100.0
+        if roi_p <= -45.0:
+            rows_to_write.append((
+                "MARKET_GLOBAL", mkt, pm_st[0], pm_st[1], round(pm_st[1] / pm_st[0] * 100.0, 1),
+                30.0, round(roi_p, 1), 0.0, 0.0, -0.18, 1,
+                f"⛔ OTOMATİK KİLİT: '{mkt}' son 30 gün kuponlarda {pm_st[1]}/{pm_st[0]} (ROI {roi_p:.1f}%)!"
+            ))
 
     c.execute("DELETE FROM error_memory_stats")
     if rows_to_write:
@@ -6264,4 +6342,286 @@ def compute_reliability_calibration_report(conn=None, max_rows: int = 5000) -> d
         "reliability_bins": bins,
         "worst_10_misses": worst_10,
         "disclaimer": "Sonuçlar istatistiksel simülasyondur, tahmin veya garanti değildir.",
+    }
+
+
+# ============================================================================
+# v35.0 DERİN TAKIM DAKİKA/SERTLİK/HAVA DNA'SI & KAPALI-DEVRE ÖĞRENME
+# ============================================================================
+
+_MIN_LABELS_6 = ("0-15'", "16-30'", "31-45+'", "46-60'", "61-75'", "76-90+'")
+
+
+def upsert_team_deep_dna_from_sr(sr_bundle: dict, home_fallback: str = "", away_fallback: str = "", conn=None) -> int:
+    """
+    Sportradar `fetch_sportradar_match_bundle` çıktısındaki 6-blok gol dakika aralıklarını,
+    özgün son-10 ev/dep formlarını, sezon taktik istatistiklerini (SoT, topa sahip olma,
+    direk, korner, kart, penaltı, clean sheet, dk/gol) ve maç ruhu indeksini `team_deep_dna`ya yazar.
+    """
+    if not isinstance(sr_bundle, dict):
+        return 0
+    close_after = False
+    if conn is None:
+        conn = get_conn()
+        close_after = True
+    c = conn.cursor()
+    updated = 0
+    try:
+        for side, fb_name in (("home", home_fallback), ("away", away_fallback)):
+            tname = str(sr_bundle.get(f"{side}_name") or fb_name or "").strip()
+            if not tname:
+                continue
+            _, tkey = canonical_team_tokens(tname)
+            if not tkey:
+                continue
+            lx = sr_bundle.get(f"{side}_lastx") or {}
+            ds = sr_bundle.get(f"{side}_deep_stats") or {}
+            if not lx and not ds:
+                continue
+
+            prev = c.execute("SELECT cards_heat_min_json, timeline_matches, goals_scored_min_json, goals_conceded_min_json FROM team_deep_dna WHERE team_key=?", (tkey,)).fetchone()
+            cards_json = prev["cards_heat_min_json"] if prev and prev["cards_heat_min_json"] else "[0,0,0,0,0,0]"
+            tl_m = int(prev["timeline_matches"] or 0) if prev else 0
+
+            gs = ds.get("goals_scored_min")
+            gc = ds.get("goals_conceded_min")
+            gs_json = json.dumps(gs) if (isinstance(gs, list) and len(gs) == 6 and sum(gs) > 0) else (prev["goals_scored_min_json"] if prev else "[0,0,0,0,0,0]")
+            gc_json = json.dumps(gc) if (isinstance(gc, list) and len(gc) == 6 and sum(gc) > 0) else (prev["goals_conceded_min_json"] if prev else "[0,0,0,0,0,0]")
+
+            try:
+                gs_arr = json.loads(gs_json)
+            except Exception:
+                gs_arr = [0, 0, 0, 0, 0, 0]
+            late_pct = round(gs_arr[5] / max(1, sum(gs_arr)) * 100.0, 1) if sum(gs_arr) >= 5 else 22.0
+            fg_r = float(lx.get("first_goal_rate") if lx.get("first_goal_rate") is not None else 50.0)
+            cb_r = float(lx.get("comeback_rate") if lx.get("comeback_rate") is not None else 14.0)
+            unb = int(lx.get("unbeaten_streak") or 0)
+            # Maç Ruhu / Takım Direnci İndeksi (0-100): ilk gol + geç gol + geri dönüş + yenilmezlik serisi
+            spirit = round(max(10.0, min(98.0, 0.35 * fg_r + 0.30 * min(100.0, cb_r * 2.5) + 0.20 * min(100.0, late_pct * 3.0) + 0.15 * min(100.0, unb * 12.0))), 1)
+
+            c.execute("""INSERT OR REPLACE INTO team_deep_dna (
+                team_key, team_name, sr_uid,
+                goals_scored_min_json, goals_conceded_min_json, cards_heat_min_json, timeline_matches,
+                last10_all_gf, last10_all_ga, last10_all_ppg,
+                last10_home_gf, last10_home_ga, last10_home_ppg, last10_home_n,
+                last10_away_gf, last10_away_ga, last10_away_ppg, last10_away_n,
+                shots_on_goal_pg, shots_off_goal_pg, shots_blocked_pg, woodwork_pg,
+                possession_pct, corners_pg, freekicks_pg, yellows_pg, reds_pg,
+                clean_sheet_pct, failed_to_score_pct, pen_scored, pen_missed,
+                min_per_goal_scored, min_per_goal_conceded,
+                first_goal_rate, last_goal_76_90_rate, comeback_rate, spirit_index,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", (
+                tkey, tname, int(ds.get("sr_uid") or sr_bundle.get(f"{side}_sr_uid") or 0),
+                gs_json, gc_json, cards_json, tl_m,
+                float(lx.get("goals_for_avg") or 0.0), float(lx.get("goals_against_avg") or 0.0), float(lx.get("ppg_10") or 0.0),
+                float(lx.get("home_gf_avg") or 0.0), float(lx.get("home_ga_avg") or 0.0), float(lx.get("home_ppg_10") or 0.0), int(lx.get("home_n_10") or 0),
+                float(lx.get("away_gf_avg") or 0.0), float(lx.get("away_ga_avg") or 0.0), float(lx.get("away_ppg_10") or 0.0), int(lx.get("away_n_10") or 0),
+                float(ds.get("shots_on_goal_pg") or 0.0), float(ds.get("shots_off_goal_pg") or 0.0), float(ds.get("shots_blocked_pg") or 0.0), float(ds.get("woodwork_pg") or 0.0),
+                float(ds.get("possession_pct") or 50.0), float(ds.get("corners_pg") or 0.0), float(ds.get("freekicks_pg") or 0.0), float(ds.get("yellows_pg") or 0.0), float(ds.get("reds_pg") or 0.0),
+                float(ds.get("clean_sheet_pct") or 0.0), float(ds.get("failed_to_score_pct") or 0.0), int(ds.get("pen_scored") or 0), int(ds.get("pen_missed") or 0),
+                float(ds.get("min_per_goal_scored") or 0.0), float(ds.get("min_per_goal_conceded") or 0.0),
+                fg_r, late_pct, cb_r, spirit,
+            ))
+            updated += 1
+        if close_after:
+            conn.commit()
+    except Exception:
+        pass
+    finally:
+        if close_after:
+            conn.close()
+    return updated
+
+
+def record_team_weather_outcome(home: str, away: str, weather_cat: str, hg: int, ag: int, conn=None) -> bool:
+    """v35.0 Biten maçın gerçek hava koşulunda (CLEAR/CLOUDY/RAIN/FOG/STORM_SNOW) takım performansını kaydeder."""
+    wc = str(weather_cat or "").strip().upper()
+    if wc not in ("CLEAR", "CLOUDY", "RAIN", "FOG", "STORM_SNOW"):
+        return False
+    close_after = False
+    if conn is None:
+        conn = get_conn()
+        close_after = True
+    try:
+        c = conn.cursor()
+        is_o25 = 1 if (hg + ag) >= 3 else 0
+        is_bt = 1 if (hg >= 1 and ag >= 1) else 0
+        for tname, gf, ga in ((home, hg, ag), (away, ag, hg)):
+            _, tk = canonical_team_tokens(tname)
+            if not tk:
+                continue
+            w = 1 if gf > ga else 0
+            d = 1 if gf == ga else 0
+            l = 1 if gf < ga else 0
+            c.execute("""INSERT INTO team_weather_perf
+                (team_key, weather_cat, matches, wins, draws, losses, gf, ga, o25_cnt, btts_cnt, updated_at)
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(team_key, weather_cat) DO UPDATE SET
+                    matches = matches + 1,
+                    wins = wins + excluded.wins,
+                    draws = draws + excluded.draws,
+                    losses = losses + excluded.losses,
+                    gf = gf + excluded.gf,
+                    ga = ga + excluded.ga,
+                    o25_cnt = o25_cnt + excluded.o25_cnt,
+                    btts_cnt = btts_cnt + excluded.btts_cnt,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (tk, wc, w, d, l, gf, ga, is_o25, is_bt))
+        if close_after:
+            conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        if close_after:
+            conn.close()
+
+
+def mine_recent_finished_timelines(max_matches: int = 20) -> dict:
+    """
+    v35.0 Yeni bitmiş elit maçların `match_timeline/{brid}` olaylarını paralel indirip
+    6-blok KART/SERTLİK ısı haritasını (`cards_heat_min_json`) ve hava durumu performansını
+    (`team_weather_perf`) otomatik biriktirir (otonom kapalı-devre öğrenme).
+    """
+    from live_data import fetch_match_timeline_events
+    conn = get_conn()
+    c = conn.cursor()
+    rows = c.execute("""
+        SELECT id, brid, home_team, away_team, actual_score, weather_cat
+        FROM simulation_logs
+        WHERE status='VERIFIED' AND is_elite=1
+          AND brid IS NOT NULL AND brid != ''
+          AND (timeline_mined IS NULL OR timeline_mined = 0)
+          AND actual_score IS NOT NULL AND INSTR(actual_score, '-') > 0
+        ORDER BY id DESC
+        LIMIT ?
+    """, (int(max(1, min(60, max_matches))),)).fetchall()
+    conn.close()
+    if not rows:
+        return {"ok": True, "mined": 0}
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        tl_list = list(ex.map(lambda r: fetch_match_timeline_events(r["brid"]), rows))
+
+    conn = get_conn()
+    c = conn.cursor()
+    mined = 0
+    wx_saved = 0
+    for r, tl in zip(rows, tl_list):
+        c.execute("UPDATE simulation_logs SET timeline_mined=1 WHERE id=?", (r["id"],))
+        if r["weather_cat"]:
+            try:
+                hg, ag = [int(z.strip()) for z in str(r["actual_score"]).split("-")[:2]]
+                if record_team_weather_outcome(r["home_team"], r["away_team"], r["weather_cat"], hg, ag, conn=conn):
+                    wx_saved += 1
+            except Exception:
+                pass
+        if not tl or tl.get("total_events", 0) == 0:
+            continue
+        mined += 1
+        for tname, c_add, g_add, gc_add in (
+            (r["home_team"], tl["home_cards_min"], tl["home_goals_min"], tl["away_goals_min"]),
+            (r["away_team"], tl["away_cards_min"], tl["away_goals_min"], tl["home_goals_min"]),
+        ):
+            _, tk = canonical_team_tokens(tname)
+            if not tk:
+                continue
+            prev = c.execute("SELECT cards_heat_min_json, goals_scored_min_json, goals_conceded_min_json, timeline_matches FROM team_deep_dna WHERE team_key=?", (tk,)).fetchone()
+            if prev:
+                cur_c = json.loads(prev["cards_heat_min_json"] or "[0,0,0,0,0,0]")
+                cur_gs = json.loads(prev["goals_scored_min_json"] or "[0,0,0,0,0,0]")
+                cur_gc = json.loads(prev["goals_conceded_min_json"] or "[0,0,0,0,0,0]")
+                new_c = [int(cur_c[i]) + int(c_add[i]) for i in range(6)]
+                new_gs = [int(cur_gs[i]) + int(g_add[i]) for i in range(6)] if sum(cur_gs) == 0 else cur_gs
+                new_gc = [int(cur_gc[i]) + int(gc_add[i]) for i in range(6)] if sum(cur_gc) == 0 else cur_gc
+                c.execute("""UPDATE team_deep_dna
+                    SET cards_heat_min_json=?, goals_scored_min_json=?, goals_conceded_min_json=?,
+                        timeline_matches=COALESCE(timeline_matches,0)+1, updated_at=CURRENT_TIMESTAMP
+                    WHERE team_key=?""", (json.dumps(new_c), json.dumps(new_gs), json.dumps(new_gc), tk))
+            else:
+                c.execute("""INSERT OR IGNORE INTO team_deep_dna
+                    (team_key, team_name, goals_scored_min_json, goals_conceded_min_json, cards_heat_min_json, timeline_matches, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)""",
+                    (tk, tname, json.dumps(g_add), json.dumps(gc_add), json.dumps(c_add)))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "mined": mined, "weather_outcomes": wx_saved}
+
+
+def cleanup_duplicate_predictions(conn=None) -> int:
+    """v35.0 Aynı gün aynı maç+tahmin için mükerrer kaydedilmiş `predictions` satırlarını temizler (en eski satırı korur)."""
+    close_after = False
+    if conn is None:
+        conn = get_conn()
+        close_after = True
+    try:
+        c = conn.cursor()
+        before = c.execute("SELECT COUNT(*) FROM predictions").fetchone()[0] or 0
+        c.execute("""
+            DELETE FROM predictions
+            WHERE id NOT IN (
+                SELECT MIN(id) FROM predictions
+                GROUP BY match_date, LOWER(TRIM(home_team)), LOWER(TRIM(away_team)), LOWER(TRIM(prediction))
+            )
+        """)
+        after = c.execute("SELECT COUNT(*) FROM predictions").fetchone()[0] or 0
+        removed = max(0, before - after)
+        if removed > 0:
+            recalc_stats(conn)
+        if close_after:
+            conn.commit()
+        return removed
+    except Exception:
+        return 0
+    finally:
+        if close_after:
+            conn.close()
+
+
+def get_team_deep_dna_report(team_name: str) -> dict:
+    """v35.0 Bir takımın 6-blok gol/kart dakika DNA'sını, özgün son-10 ev/dep formunu ve hava durumu hafızasını döndürür."""
+    _, tk = canonical_team_tokens(team_name)
+    dd = (_MEMORY_SNAPSHOT.get("team_deep_dna") or {}).get(tk)
+    if not dd:
+        conn = get_conn()
+        r = conn.execute("SELECT * FROM team_deep_dna WHERE team_key=?", (tk,)).fetchone()
+        conn.close()
+        if not r:
+            return {"ok": False, "error": f"'{team_name}' için henüz derin dakika DNA'sı birikmedi."}
+        dd = dict(r)
+        for jk in ("goals_scored_min_json", "goals_conceded_min_json", "cards_heat_min_json"):
+            dd[jk.replace("_json", "")] = json.loads(dd.get(jk) or "[0,0,0,0,0,0]")
+    gs = dd.get("goals_scored_min") or [0]*6
+    ch = dd.get("cards_heat_min") or [0]*6
+    peak_g_idx = max(range(6), key=lambda i: gs[i]) if sum(gs) > 0 else 5
+    peak_c_idx = max(range(6), key=lambda i: ch[i]) if sum(ch) > 0 else 5
+    wx = (_MEMORY_SNAPSHOT.get("team_weather_perf") or {}).get(tk) or {}
+    return {
+        "ok": True,
+        "team_name": dd.get("team_name") or team_name,
+        "goal_minutes_labels": list(_MIN_LABELS_6),
+        "goals_scored_min": gs,
+        "goals_conceded_min": dd.get("goals_conceded_min") or [0]*6,
+        "cards_heat_min": ch,
+        "peak_goal_window": _MIN_LABELS_6[peak_g_idx],
+        "peak_heat_window": _MIN_LABELS_6[peak_c_idx],
+        "spirit_index": dd.get("spirit_index", 50.0),
+        "last10_all": {"gf": dd.get("last10_all_gf"), "ga": dd.get("last10_all_ga"), "ppg": dd.get("last10_all_ppg")},
+        "last10_home": {"n": dd.get("last10_home_n"), "gf": dd.get("last10_home_gf"), "ga": dd.get("last10_home_ga"), "ppg": dd.get("last10_home_ppg")},
+        "last10_away": {"n": dd.get("last10_away_n"), "gf": dd.get("last10_away_gf"), "ga": dd.get("last10_away_ga"), "ppg": dd.get("last10_away_ppg")},
+        "tactical": {
+            "shots_on_goal_pg": dd.get("shots_on_goal_pg"),
+            "shots_off_goal_pg": dd.get("shots_off_goal_pg"),
+            "woodwork_pg": dd.get("woodwork_pg"),
+            "possession_pct": dd.get("possession_pct"),
+            "corners_pg": dd.get("corners_pg"),
+            "yellows_pg": dd.get("yellows_pg"),
+            "reds_pg": dd.get("reds_pg"),
+            "clean_sheet_pct": dd.get("clean_sheet_pct"),
+            "failed_to_score_pct": dd.get("failed_to_score_pct"),
+            "min_per_goal_scored": dd.get("min_per_goal_scored"),
+            "min_per_goal_conceded": dd.get("min_per_goal_conceded"),
+        },
+        "weather_perf": wx,
     }
