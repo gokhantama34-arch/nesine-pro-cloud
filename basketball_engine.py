@@ -231,6 +231,35 @@ def fetch_basketball_bulletin(elite_only: bool = True, enrich_limit: int = 16, f
     except Exception:
         bk_news = []
 
+    # v36.0 8-Kanal Veri Madenciliği basketbol takım sinyalleri (RealGM/Eurohoops/CBS/YouTube/Reddit)
+    bk_mined = {}
+    try:
+        init_db()
+        _cm = get_conn()
+        for _rm in _cm.execute("SELECT * FROM mined_team_signals WHERE sport='BASKETBALL'").fetchall():
+            _dm = dict(_rm)
+            bk_mined[_dm["team_key"]] = _dm
+            _nf = norm_txt(_dm.get("team_name") or "")
+            if _nf:
+                bk_mined[_nf] = _dm
+        _cm.close()
+    except Exception:
+        bk_mined = {}
+
+    def _lookup_bk_mined(t_name: str):
+        if not bk_mined:
+            return None
+        nf = norm_txt(t_name)
+        if nf in bk_mined:
+            return bk_mined[nf]
+        for tk_part in nf.split():
+            if len(tk_part) >= 5 and tk_part in bk_mined:
+                return bk_mined[tk_part]
+        for k_m, v_m in bk_mined.items():
+            if len(k_m) >= 5 and (k_m in nf or nf in k_m):
+                return v_m
+        return None
+
     out_matches = []
     for m in parsed:
         sr = sr_map.get(m["code"]) or {}
@@ -256,6 +285,29 @@ def fetch_basketball_bulletin(elite_only: bool = True, enrich_limit: int = 16, f
             stat_a = 0.5 * (a_off + h_def)
             proj_h = 0.68 * proj_h + 0.32 * stat_h
             proj_a = 0.68 * proj_a + 0.32 * stat_a
+
+        h_ms_bk = _lookup_bk_mined(home)
+        a_ms_bk = _lookup_bk_mined(away)
+        mined_notes = []
+        for _ms_obj, _is_hm, _lbl in ((h_ms_bk, True, home), (a_ms_bk, False, away)):
+            if not _ms_obj or int(_ms_obj.get("mention_count_72h") or 0) < 1:
+                continue
+            delta_pts = 0.0
+            if float(_ms_obj.get("injury_att_score") or 0.0) >= 0.9:
+                delta_pts -= min(2.4, 1.0 * float(_ms_obj["injury_att_score"]))
+            if float(_ms_obj.get("crisis_score") or 0.0) >= 0.9:
+                delta_pts -= min(1.5, 0.8 * float(_ms_obj["crisis_score"]))
+            if float(_ms_obj.get("surge_score") or 0.0) >= 1.0:
+                delta_pts += min(1.2, 0.6 * float(_ms_obj["surge_score"]))
+            delta_pts = max(-2.5, min(1.5, delta_pts))
+            if abs(delta_pts) >= 0.5:
+                if _is_hm:
+                    proj_h += delta_pts
+                else:
+                    proj_a += delta_pts
+            hl_bk = str(_ms_obj.get("top_headline") or "").strip()
+            if hl_bk:
+                mined_notes.append(f"[🧠 Veri Ağı • {_lbl}] {hl_bk[:110]}")
 
         proj_tot = proj_h + proj_a
         proj_diff = proj_h - proj_a
@@ -314,12 +366,12 @@ def fetch_basketball_bulletin(elite_only: bool = True, enrich_limit: int = 16, f
         # Haber/sakatlık eşleştirme
         ht_toks = [t for t in norm_txt(home).split() if len(t) >= 4]
         at_toks = [t for t in norm_txt(away).split() if len(t) >= 4]
-        matched_news = []
+        matched_news = list(mined_notes[:1])
         for nw in bk_news:
             fl = nw.get("fold") or ""
             if any(t in fl for t in ht_toks) or any(t in fl for t in at_toks):
                 matched_news.append(nw.get("title", "")[:120])
-                if len(matched_news) >= 2:
+                if len(matched_news) >= 3:
                     break
 
         out_matches.append({
