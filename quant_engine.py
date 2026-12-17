@@ -375,11 +375,82 @@ def compute_10factor_fundamentals(
         factors.append({"id": "F12", "name": "Hava Hafızası & Maç Ruhu/Direnç", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Hava geçmişi/ruh verisi birikiyor"})
 
+    # F13: v36.0 8-Kanallı Otonom Veri Madenciliği & FTS5 Bilgi Ağı Sinyalleri (YouTube/Podcast/Sosyal/Haber/Taktik/arXiv)
+    h_ms = (learned.get("home_mined_signals") or {}) if isinstance(learned, dict) else {}
+    a_ms = (learned.get("away_mined_signals") or {}) if isinstance(learned, dict) else {}
+    h_mcnt = int(h_ms.get("mention_count_72h") or 0)
+    a_mcnt = int(a_ms.get("mention_count_72h") or 0)
+    mined_alerts = []
+    if h_mcnt >= 1 or a_mcnt >= 1:
+        f13_h = f13_a = 0.0
+        parts_13 = []
+
+        def _apply_ms(ms, side_lbl, is_home):
+            nonlocal f13_h, f13_a, tot_dkappa, tot_drho
+            if int(ms.get("mention_count_72h") or 0) < 1:
+                return
+            ia = min(3.0, float(ms.get("injury_att_score") or 0.0))
+            id_ = min(3.0, float(ms.get("injury_def_score") or 0.0))
+            igk = int(ms.get("injury_gk_flag") or 0)
+            iret = min(2.0, float(ms.get("injury_return_score") or 0.0))
+            rot = float(ms.get("rotation_risk") or 0.0)
+            nc = int(ms.get("new_coach_flag") or 0)
+            cri = min(2.5, float(ms.get("crisis_score") or 0.0))
+            srg = min(2.5, float(ms.get("surge_score") or 0.0))
+            prs = float(ms.get("press_score") or 0.0)
+            low = float(ms.get("low_block_score") or 0.0)
+            own_d = opp_d = 0.0
+            tags_s = []
+            if ia >= 0.9:
+                own_d -= 0.022 * ia; tags_s.append("Hücum Eksik")
+            if id_ >= 0.9:
+                opp_d += 0.018 * id_; tags_s.append("Savunma Eksik")
+            if igk:
+                opp_d += 0.045; tot_dkappa -= 1.0; tags_s.append("Kaleci Şüpheli")
+            if iret >= 0.9:
+                own_d += 0.018 * iret; tags_s.append("Kadro Dönüşü")
+            if nc or rot >= 1.3:
+                tot_dkappa -= 1.2
+                tags_s.append("Yeni Hoca" if nc else "Rotasyon Riski")
+            if low >= 1.1:
+                own_d -= 0.025; opp_d -= 0.025; tot_drho -= 0.008; tags_s.append("Alçak Blok")
+            elif prs >= 1.1:
+                own_d += 0.020; opp_d += 0.020; tags_s.append("Yüksek Pres")
+            if cri >= 0.9:
+                own_d -= 0.018 * cri; tags_s.append("Moral/Kriz")
+            elif srg >= 1.0:
+                own_d += 0.015 * srg; tags_s.append("Form Çıkışı")
+            if is_home:
+                f13_h += own_d; f13_a += opp_d
+            else:
+                f13_a += own_d; f13_h += opp_d
+            if tags_s:
+                parts_13.append(f"{side_lbl}: {', '.join(tags_s[:2])} ({ms.get('mention_count_72h')} kaynak)")
+                hl = str(ms.get("top_headline") or "").strip()
+                if hl:
+                    mined_alerts.append(f"[{side_lbl} • {tags_s[0]}] {hl[:140]}")
+
+        _apply_ms(h_ms, "Ev", True)
+        _apply_ms(a_ms, "Dep", False)
+        if parts_13:
+            covered += 1
+            f13_h = round(max(-0.10, min(0.09, f13_h)), 3)
+            f13_a = round(max(-0.10, min(0.09, f13_a)), 3)
+            tot_dlh += f13_h; tot_dla += f13_a
+            factors.append({"id": "F13", "name": "8-Kanal Veri Ağı & Bilgi Madenciliği", "has_data": True, "dlh": f13_h, "dla": f13_a,
+                            "note": " | ".join(parts_13)})
+        else:
+            factors.append({"id": "F13", "name": "8-Kanal Veri Ağı & Bilgi Madenciliği", "has_data": True, "dlh": 0.0, "dla": 0.0,
+                            "note": f"Nötr medya/taktik taraması ({h_mcnt + a_mcnt} kayıt)"})
+    else:
+        factors.append({"id": "F13", "name": "8-Kanal Veri Ağı & Bilgi Madenciliği", "has_data": False, "dlh": 0.0, "dla": 0.0,
+                        "note": "Son 96 saatte bu maç için kritik madencilik sinyali yok"})
+
     return {
         "factors": factors,
         "covered_count": covered,
-        "total_factors": 12,
-        "coverage_pct": round(min(100.0, covered / 12.0 * 100.0), 0),
+        "total_factors": 13,
+        "coverage_pct": round(min(100.0, covered / 13.0 * 100.0), 0),
         "delta_lh": round(max(-0.30, min(0.30, tot_dlh)), 3),
         "delta_la": round(max(-0.30, min(0.30, tot_dla)), 3),
         "delta_kappa": round(max(-4.5, min(2.0, tot_dkappa)), 2),
@@ -392,6 +463,7 @@ def compute_10factor_fundamentals(
         "away_block_w": a_block_w,
         "peak_goal_window": peak_goal_win,
         "peak_heat_window": peak_heat_win,
+        "mined_alerts": mined_alerts[:4],
     }
 
 
