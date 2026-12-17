@@ -129,6 +129,28 @@ _AUTO_CYCLE_LOCK = threading.Lock()
 PLAYBOOK04_DISCLAIMER = "Sonuçlar istatistiksel simülasyondur, tahmin veya garanti değildir."
 
 
+def invalidate_all_prediction_caches():
+    """v37.0: Veri Ağı veya öğrenme güncellendiğinde futbol bülten analiz, basketbol ve rapor önbelleklerini anında temizler."""
+    try:
+        _BULLETIN_CACHE["analyzed_all"] = None
+        _BULLETIN_CACHE["analyzed_ts"] = 0.0
+        _BULLETIN_CACHE["sim_map"] = {}
+    except Exception:
+        pass
+    try:
+        conn = get_conn()
+        conn.execute("DELETE FROM live_api_cache WHERE cache_key LIKE 'nesine_bk_bul_v1_%'")
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+    try:
+        from learning_engine import invalidate_sim_report_cache as _inv_src
+        _inv_src()
+    except Exception:
+        pass
+
+
 def _real_bulletin_disk_cache_path():
     try:
         base_dir = os.path.dirname(os.path.abspath(DB_PATH))
@@ -902,7 +924,7 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
     try:
         conn_ex = get_conn()
         for rx in conn_ex.execute(
-            "SELECT match_key, status, mcse_pct, sim_home_xg, sim_away_xg, mc_home_pct, mc_draw_pct, mc_away_pct, sim_verdict, featured_score FROM simulation_logs"
+            "SELECT match_key, status, mcse_pct, sim_home_xg, sim_away_xg, mc_home_pct, mc_draw_pct, mc_away_pct, sim_verdict, featured_score, COALESCE(f13_dlh, 0.0), COALESCE(f13_dla, 0.0) FROM simulation_logs"
         ).fetchall():
             existing_sim_rows[str(rx[0])] = {
                 "status": str(rx[1] or "PENDING"),
@@ -914,6 +936,8 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
                 "mc_away_pct": float(rx[7] or 32.0),
                 "sim_verdict": str(rx[8] or ""),
                 "featured_score": str(rx[9] or "1-0"),
+                "f13_dlh": float(rx[10] or 0.0),
+                "f13_dla": float(rx[11] or 0.0),
             }
         conn_ex.close()
     except Exception:
@@ -942,6 +966,9 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
         lh = max(0.30, min(3.85, float(intel.get("calc_home_xg") or 1.35)))
         la = max(0.24, min(3.55, float(intel.get("calc_away_xg") or 1.05)))
 
+        f10_cur = qs.get("factors_10") or {}
+        cur_f13_h = float(f10_cur.get("f13_dlh") or 0.0)
+        cur_f13_a = float(f10_cur.get("f13_dla") or 0.0)
         _, hk_chk = canonical_team_tokens(m.get("home") or "")
         _, ak_chk = canonical_team_tokens(m.get("away") or "")
         mkey_chk = f"{m_date}__{hk_chk}__{ak_chk}"
@@ -949,8 +976,13 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
         if ex_r:
             if ex_r["status"] in ("VERIFIED", "VOID"):
                 continue
+            f13_shifted = (
+                abs(float(ex_r.get("f13_dlh") or 0.0) - cur_f13_h) >= 0.015
+                or abs(float(ex_r.get("f13_dla") or 0.0) - cur_f13_a) >= 0.015
+            )
             if (
                 not force_resim
+                and not f13_shifted
                 and 0.0 < ex_r["mcse_pct"] <= 0.14
                 and (
                     eff_runs < 100000
@@ -1102,6 +1134,12 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
             "news_alerts": (tg_m or {}).get("news_alerts") or [],
             "surprise_tips": (tg_m or {}).get("surprise_tips") or [],
         }, ensure_ascii=False) if tg_m else ""
+        _f10_rec = (((an.get("intelligence") or {}).get("quant_summary") or {}).get("factors_10") or {})
+        _f13_dlh_r = float(_f10_rec.get("f13_dlh") or 0.0)
+        _f13_dla_r = float(_f10_rec.get("f13_dla") or 0.0)
+        _f13_note_r = str(_f10_rec.get("f13_note") or "")[:240]
+        _f13_srcs_r = ",".join(str(x) for x in (_f10_rec.get("f13_source_keys") or []) if x)[:240]
+        _f13_tags_r = ",".join(str(x) for x in (_f10_rec.get("f13_signal_tags") or []) if x)[:200]
         records.append({
             "home": m.get("home"),
             "away": m.get("away"),
@@ -1131,6 +1169,11 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
             "triple_confluence_tier": triple_tier_s,
             "draw_radar_tier": str(dr_o.get("tier") or ""),
             "draw_radar_market": str(dr_o.get("best_draw_market") or ""),
+            "f13_dlh": _f13_dlh_r,
+            "f13_dla": _f13_dla_r,
+            "f13_note": _f13_note_r,
+            "f13_source_keys": _f13_srcs_r,
+            "f13_signal_tags": _f13_tags_r,
             **sim_o,
         })
 
@@ -1145,7 +1188,10 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
         if (sim_o.get("draw_radar") or {}).get("tier"):
             draw_radar_cnt += 1
 
-    _BULLETIN_CACHE["sim_map"] = sim_map
+    if len(analyzed_matches) >= 50:
+        _BULLETIN_CACHE["sim_map"] = sim_map
+    else:
+        _BULLETIN_CACHE.setdefault("sim_map", {}).update(sim_map)
     return {
         "scanned": len(records) + skipped_already_200k,
         "simulated_now": len(records),
@@ -1158,6 +1204,84 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
         "total_virtual_matches": len(records) * eff_runs,
         "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
         "sim_map": sim_map,
+    }
+
+
+def resimulate_f13_impacted_pending_matches(max_matches: int = 24, runs_per_match: int = None) -> dict:
+    """
+    v37.0: Veri Ağı taramasından sonra tüm tahmin önbelleklerini temizler, güncel F13 sinyali
+    en az 0.015 değişen (veya ilk kez F13 alan) yaklaşan PENDING maçları hedefli olarak yeniden simüle eder.
+    """
+    t0 = time.time()
+    is_android = (os.environ.get("NESINE_ANDROID_MODE") == "1")
+    eff_r = int(runs_per_match or (8000 if is_android else 25000))
+    invalidate_all_prediction_caches()
+    try:
+        from learning_engine import refresh_learning_snapshot
+        refresh_learning_snapshot()
+    except Exception:
+        pass
+
+    prev_map = {}
+    done_keys = set()
+    try:
+        conn = get_conn()
+        for r in conn.execute("SELECT match_key, status, COALESCE(f13_dlh, 0.0), COALESCE(f13_dla, 0.0) FROM simulation_logs").fetchall():
+            mk = str(r[0])
+            st = str(r[1] or "PENDING")
+            if st in ("VERIFIED", "VOID"):
+                done_keys.add(mk)
+            else:
+                prev_map[mk] = (float(r[2] or 0.0), float(r[3] or 0.0))
+        conn.close()
+    except Exception:
+        pass
+
+    bul = fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=False, skip_auto_capture=True)
+    matches = (bul.get("matches") or []) if isinstance(bul, dict) else []
+    today = datetime.date.today()
+    today_iso = today.isoformat()
+    max_dt = (today + datetime.timedelta(days=5)).isoformat()
+
+    impacted = []
+    for m in matches:
+        m_dt = str(m.get("match_date") or today_iso)[:10]
+        if not (today_iso <= m_dt <= max_dt):
+            continue
+        _, hk = canonical_team_tokens(m.get("home") or "")
+        _, ak = canonical_team_tokens(m.get("away") or "")
+        mkey = f"{m_dt}__{hk}__{ak}"
+        if mkey in done_keys:
+            continue
+        f10 = ((((m.get("analysis") or {}).get("intelligence") or {}).get("quant_summary") or {}).get("factors_10") or {})
+        nh = float(f10.get("f13_dlh") or 0.0)
+        na = float(f10.get("f13_dla") or 0.0)
+        if mkey in prev_map:
+            oh, oa = prev_map[mkey]
+            shift = max(abs(nh - oh), abs(na - oa))
+            if shift >= 0.015:
+                impacted.append((1 if m.get("is_elite") else 0, shift, m))
+        elif m.get("is_elite") and (abs(nh) + abs(na)) >= 0.015:
+            impacted.append((1, abs(nh) + abs(na), m))
+
+    impacted.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    chosen = [x[2] for x in impacted[:max(1, int(max_matches or 24))]]
+    sim_res = {}
+    if chosen:
+        sim_res = bulk_capture_all_bulletin_simulations(chosen, runs_per_match=eff_r, force_resim=True)
+        try:
+            from learning_engine import invalidate_sim_report_cache as _inv_src
+            _inv_src()
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "checked_pending": len(prev_map),
+        "impacted_found": len(impacted),
+        "resimulated_count": len(chosen),
+        "runs_per_match": eff_r,
+        "sample_matches": [f"{x.get('home')} - {x.get('away')}" for x in chosen[:5]],
+        "elapsed_sec": round(time.time() - t0, 1),
     }
 
 
@@ -1287,6 +1411,22 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
         except Exception:
             web_cycle = {}
 
+        # v37.0 8-Kanallı Otonom Veri Madenciliği'ni toplu simülasyondan ÖNCE çalıştır (taze F13 aynı döngüye girsin!)
+        miner_cycle = {}
+        try:
+            from data_miner import run_autonomous_data_mining_cycle
+            elite_up = [m for m in all_matches if m.get("is_elite") and m.get("home") and m.get("away")][:8]
+            miner_cycle = run_autonomous_data_mining_cycle(upcoming_matches=elite_up, force=False, min_interval_sec=2400)
+            if isinstance(miner_cycle, dict) and not miner_cycle.get("skipped_fresh") and (
+                int(miner_cycle.get("newly_inserted") or 0) > 0 or int(miner_cycle.get("teams_signaled_96h") or 0) > 0
+            ):
+                invalidate_all_prediction_caches()
+                bul_ref = fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=False, skip_auto_capture=True)
+                if isinstance(bul_ref, dict) and bul_ref.get("matches"):
+                    all_matches = bul_ref["matches"]
+        except Exception as e_dm:
+            print(f"[DATA_MINER_ERR] {e_dm}")
+
         # v34.0 Artımlı Football-Data.co.uk + GitHub Hakem CSV + OpenFootball Senkronizasyonu (12 saatte bir)
         try:
             from learning_engine import sync_football_data_co_uk_incremental
@@ -1342,6 +1482,11 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
             except Exception as e_web:
                 print(f"[WEB_VERIFY_ERR] {e_web}")
                 web_ver = {}
+            try:
+                from data_miner import verify_mined_signals_and_update_weights
+                verify_mined_signals_and_update_weights(conn)
+            except Exception as e_mv:
+                print(f"[MINER_VERIFY_ERR] {e_mv}")
             em_res = rebuild_error_memory(conn)
             ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
             try:
@@ -1371,14 +1516,6 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
             generate_basketball_coupons(save_logs=True)
         except Exception:
             pass
-
-        # v36.0 8-Kanallı Otonom Veri Madenciliği & FTS5 Bilgi Ağı (40 dk'da bir)
-        try:
-            from data_miner import run_autonomous_data_mining_cycle
-            elite_up = [m for m in all_matches if m.get("is_elite") and m.get("home") and m.get("away")][:8]
-            run_autonomous_data_mining_cycle(upcoming_matches=elite_up, force=False, min_interval_sec=2400)
-        except Exception as e_dm:
-            print(f"[DATA_MINER_ERR] {e_dm}")
 
         try:
             from learning_engine import refresh_learning_snapshot
@@ -3849,6 +3986,12 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
                 "motivation_note": mot_obj.get("note") or "",
                 "editor_note": ed_obj.get("consensus_note") or "",
                 "news_alert": ((nw_obj.get("headlines") or [""])[0]),
+                "mined_alerts": ((((an.get("intelligence") or {}).get("quant_summary") or {}).get("factors_10") or {}).get("mined_alerts") or [])[:2],
+                "f13_note": (
+                    f"🧠 Veri Ağı ({float(((((an.get('intelligence') or {}).get('quant_summary') or {}).get('factors_10') or {}).get('f13_dlh')) or 0.0):+.2f}/{float(((((an.get('intelligence') or {}).get('quant_summary') or {}).get('factors_10') or {}).get('f13_dla')) or 0.0):+.2f})"
+                    if ((((an.get("intelligence") or {}).get("quant_summary") or {}).get("factors_10") or {}).get("f13_note"))
+                    else ""
+                ),
                 "error_memory_alerts": (an.get("error_memory_alerts") or [])[:2],
                 "tg_intel_note": (
                     f"📡 Telegram ({(an.get('telegram_intel') or {}).get('total_signals', 0)} sinyal"
