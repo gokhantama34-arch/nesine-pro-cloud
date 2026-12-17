@@ -1672,6 +1672,15 @@ def refresh_learning_snapshot():
     except Exception:
         pass
 
+    mined_sigs = {}
+    try:
+        c.execute("SELECT * FROM mined_team_signals")
+        for r in c.fetchall():
+            d = dict(r)
+            mined_sigs[(d["team_key"], str(d.get("sport") or "FOOTBALL").upper())] = d
+    except Exception:
+        pass
+
     hist_corpus = int(sys_meta.get("historical_corpus_matches") or 0)
     cloud_learned = int(sys_meta.get("cloud_learned_matches_total") or 0)
     conn.close()
@@ -1695,6 +1704,7 @@ def refresh_learning_snapshot():
         _MEMORY_SNAPSHOT["referee_profiles"] = ref_profs
         _MEMORY_SNAPSHOT["team_deep_dna"] = deep_dna
         _MEMORY_SNAPSHOT["team_weather_perf"] = wx_perf
+        _MEMORY_SNAPSHOT["mined_team_signals"] = mined_sigs
         _MEMORY_SNAPSHOT["system_meta"] = sys_meta
         _MEMORY_SNAPSHOT["last_cycle_report"]["total_learned_matches"] = max(tot_learned, hist_corpus, cloud_learned)
         _MEMORY_SNAPSHOT["last_cycle_report"]["historical_corpus_matches"] = hist_corpus
@@ -1803,6 +1813,9 @@ def get_learned_insights_for_match(league: str, home: str, away: str):
     a_deep = dd_map.get(akey_raw)
     h_wxp = wx_map.get(hkey_raw) or {}
     a_wxp = wx_map.get(akey_raw) or {}
+    ms_map = _MEMORY_SNAPSHOT.get("mined_team_signals") or {}
+    h_mined = ms_map.get((hkey_raw, "FOOTBALL")) or {}
+    a_mined = ms_map.get((akey_raw, "FOOTBALL")) or {}
 
     return {
         "league_profile": lg_prof,
@@ -1811,6 +1824,8 @@ def get_learned_insights_for_match(league: str, home: str, away: str):
         "away_deep_dna": a_deep,
         "home_weather_perf": h_wxp,
         "away_weather_perf": a_wxp,
+        "home_mined_signals": h_mined,
+        "away_mined_signals": a_mined,
         "league_rich": lg_rich,
         "home_profile": h_prof,
         "away_profile": a_prof,
