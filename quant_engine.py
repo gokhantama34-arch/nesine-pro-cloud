@@ -375,15 +375,22 @@ def compute_10factor_fundamentals(
         factors.append({"id": "F12", "name": "Hava Hafızası & Maç Ruhu/Direnç", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Hava geçmişi/ruh verisi birikiyor"})
 
-    # F13: v36.0 8-Kanallı Otonom Veri Madenciliği & FTS5 Bilgi Ağı Sinyalleri (YouTube/Podcast/Sosyal/Haber/Taktik/arXiv)
+    # F13: v37.0 8-Kanallı Otonom Veri Madenciliği & Kapalı Öğrenme (Bayesian kalibreli sinyal çarpanları)
     h_ms = (learned.get("home_mined_signals") or {}) if isinstance(learned, dict) else {}
     a_ms = (learned.get("away_mined_signals") or {}) if isinstance(learned, dict) else {}
+    sig_cal = (learned.get("miner_signal_cal") or {}) if isinstance(learned, dict) else {}
     h_mcnt = int(h_ms.get("mention_count_72h") or 0)
     a_mcnt = int(a_ms.get("mention_count_72h") or 0)
     mined_alerts = []
+    f13_h = f13_a = 0.0
+    f13_note_str = ""
+    f13_src_keys = []
+    f13_sig_tags = set()
     if h_mcnt >= 1 or a_mcnt >= 1:
-        f13_h = f13_a = 0.0
         parts_13 = []
+
+        def _sm(k):
+            return max(0.25, min(1.65, float(sig_cal.get(k, 1.0) or 1.0)))
 
         def _apply_ms(ms, side_lbl, is_home):
             nonlocal f13_h, f13_a, tot_dkappa, tot_drho
@@ -402,24 +409,27 @@ def compute_10factor_fundamentals(
             own_d = opp_d = 0.0
             tags_s = []
             if ia >= 0.9:
-                own_d -= 0.022 * ia; tags_s.append("Hücum Eksik")
+                own_d -= 0.022 * ia * _sm("INJURY_ATT"); tags_s.append("Hücum Eksik"); f13_sig_tags.add("INJURY_ATT")
             if id_ >= 0.9:
-                opp_d += 0.018 * id_; tags_s.append("Savunma Eksik")
+                opp_d += 0.018 * id_ * _sm("INJURY_DEF"); tags_s.append("Savunma Eksik"); f13_sig_tags.add("INJURY_DEF")
             if igk:
-                opp_d += 0.045; tot_dkappa -= 1.0; tags_s.append("Kaleci Şüpheli")
+                opp_d += 0.045 * _sm("INJURY_GK"); tot_dkappa -= 1.0; tags_s.append("Kaleci Şüpheli"); f13_sig_tags.add("INJURY_GK")
             if iret >= 0.9:
-                own_d += 0.018 * iret; tags_s.append("Kadro Dönüşü")
+                own_d += 0.018 * iret * _sm("INJURY_RETURN"); tags_s.append("Kadro Dönüşü"); f13_sig_tags.add("INJURY_RETURN")
             if nc or rot >= 1.3:
-                tot_dkappa -= 1.2
+                tot_dkappa -= 1.2 * _sm("NEW_COACH" if nc else "TACTIC_ROTATION")
                 tags_s.append("Yeni Hoca" if nc else "Rotasyon Riski")
+                f13_sig_tags.add("NEW_COACH" if nc else "TACTIC_ROTATION")
             if low >= 1.1:
-                own_d -= 0.025; opp_d -= 0.025; tot_drho -= 0.008; tags_s.append("Alçak Blok")
+                mv = _sm("TACTIC_LOW_BLOCK")
+                own_d -= 0.025 * mv; opp_d -= 0.025 * mv; tot_drho -= 0.008; tags_s.append("Alçak Blok"); f13_sig_tags.add("TACTIC_LOW_BLOCK")
             elif prs >= 1.1:
-                own_d += 0.020; opp_d += 0.020; tags_s.append("Yüksek Pres")
+                mv = _sm("TACTIC_HIGH_PRESS")
+                own_d += 0.020 * mv; opp_d += 0.020 * mv; tags_s.append("Yüksek Pres"); f13_sig_tags.add("TACTIC_HIGH_PRESS")
             if cri >= 0.9:
-                own_d -= 0.018 * cri; tags_s.append("Moral/Kriz")
+                own_d -= 0.018 * cri * _sm("MORALE_CRISIS"); tags_s.append("Moral/Kriz"); f13_sig_tags.add("MORALE_CRISIS")
             elif srg >= 1.0:
-                own_d += 0.015 * srg; tags_s.append("Form Çıkışı")
+                own_d += 0.015 * srg * _sm("MORALE_SURGE"); tags_s.append("Form Çıkışı"); f13_sig_tags.add("MORALE_SURGE")
             if is_home:
                 f13_h += own_d; f13_a += opp_d
             else:
@@ -429,6 +439,10 @@ def compute_10factor_fundamentals(
                 hl = str(ms.get("top_headline") or "").strip()
                 if hl:
                     mined_alerts.append(f"[{side_lbl} • {tags_s[0]}] {hl[:140]}")
+                for sk_i in str(ms.get("top_source_keys") or "").split(","):
+                    sk_c = sk_i.strip()
+                    if sk_c and sk_c not in f13_src_keys:
+                        f13_src_keys.append(sk_c)
 
         _apply_ms(h_ms, "Ev", True)
         _apply_ms(a_ms, "Dep", False)
@@ -437,9 +451,11 @@ def compute_10factor_fundamentals(
             f13_h = round(max(-0.10, min(0.09, f13_h)), 3)
             f13_a = round(max(-0.10, min(0.09, f13_a)), 3)
             tot_dlh += f13_h; tot_dla += f13_a
+            f13_note_str = " | ".join(parts_13)
             factors.append({"id": "F13", "name": "8-Kanal Veri Ağı & Bilgi Madenciliği", "has_data": True, "dlh": f13_h, "dla": f13_a,
-                            "note": " | ".join(parts_13)})
+                            "note": f13_note_str})
         else:
+            f13_h = f13_a = 0.0
             factors.append({"id": "F13", "name": "8-Kanal Veri Ağı & Bilgi Madenciliği", "has_data": True, "dlh": 0.0, "dla": 0.0,
                             "note": f"Nötr medya/taktik taraması ({h_mcnt + a_mcnt} kayıt)"})
     else:
@@ -463,6 +479,11 @@ def compute_10factor_fundamentals(
         "away_block_w": a_block_w,
         "peak_goal_window": peak_goal_win,
         "peak_heat_window": peak_heat_win,
+        "f13_dlh": f13_h,
+        "f13_dla": f13_a,
+        "f13_note": f13_note_str,
+        "f13_source_keys": f13_src_keys[:8],
+        "f13_signal_tags": sorted(f13_sig_tags),
         "mined_alerts": mined_alerts[:4],
     }
 
@@ -2361,6 +2382,8 @@ def quant_evaluate_match(
             "lg_avg_goals": lg_avg_base,
             "lg_draw_rate": float(lg_prof.get("draw_rate") or 25.5) / 100.0,
             "is_elite": 1.0 if tier_info.get("coupon_eligible") else 0.0,
+            "f13_dlh": float(f10_profile.get("f13_dlh") or 0.0),
+            "f13_dla": float(f10_profile.get("f13_dla") or 0.0),
         }
         base_bin = {
             "2.5 Üst": mkt_po25,
