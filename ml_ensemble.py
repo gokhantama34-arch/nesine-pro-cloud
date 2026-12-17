@@ -42,6 +42,7 @@ FEATURE_NAMES = [
     "elo_diff", "elo_rd_sum", "pi_gd",
     "rest_diff", "cong_diff", "h2h_edge", "h2h_goals_delta",
     "lg_avg_goals", "lg_draw_rate", "is_elite",
+    "f13_dlh", "f13_dla",
 ]
 
 
@@ -562,6 +563,22 @@ def train_and_persist_ml_ensemble(conn=None, external_matches=None) -> dict:
                  WHERE brid IS NOT NULL AND brid != ''
                    AND last_o1 > 1.02 AND last_ox > 1.02 AND last_o2 > 1.02""")
     odds_by_brid = {str(r["brid"]): dict(r) for r in c.fetchall()}
+    # v37.0 Kaydedilmiş F13 Veri Ağı sinyallerini maç-öncesi özellik olarak yükle (eski maçlarda 0.0, sıfır gelecek sızıntısı)
+    f13_by_brid = {}
+    f13_by_mkey = {}
+    try:
+        for rf in c.execute("""
+            SELECT match_key, brid, COALESCE(f13_dlh, 0.0), COALESCE(f13_dla, 0.0)
+            FROM simulation_logs
+            WHERE ABS(COALESCE(f13_dlh, 0.0)) > 0.001 OR ABS(COALESCE(f13_dla, 0.0)) > 0.001
+        """).fetchall():
+            pair = (float(rf[2] or 0.0), float(rf[3] or 0.0))
+            if rf[1]:
+                f13_by_brid[str(rf[1])] = pair
+            if rf[0]:
+                f13_by_mkey[str(rf[0])] = pair
+    except Exception:
+        pass
     if len(odds_by_brid) < 120 and not external_matches:
         if close_after:
             conn.close()
@@ -744,6 +761,16 @@ def train_and_persist_ml_ensemble(conn=None, external_matches=None) -> dict:
 
             tier_i = classify_match_tier(league, home, away)
             is_elite = 1.0 if tier_i.get("coupon_eligible") else 0.0
+            f13_pair = f13_by_brid.get(uid)
+            if f13_pair is None and f13_by_mkey:
+                try:
+                    from learning_engine import canonical_team_tokens as _ctt_ml
+                    _, _hk_m = _ctt_ml(home)
+                    _, _ak_m = _ctt_ml(away)
+                    f13_pair = f13_by_mkey.get(f"{m_dt}__{_hk_m}__{_ak_m}")
+                except Exception:
+                    f13_pair = None
+            f13_h_v, f13_a_v = f13_pair if f13_pair else (0.0, 0.0)
 
             fvec = {
                 "logit_p1": _logit_scalar(p1_m),
@@ -772,6 +799,8 @@ def train_and_persist_ml_ensemble(conn=None, external_matches=None) -> dict:
                 "lg_avg_goals": lg_avg_g,
                 "lg_draw_rate": lg_draw_r,
                 "is_elite": is_elite,
+                "f13_dlh": f13_h_v,
+                "f13_dla": f13_a_v,
             }
             X_list.append(build_feature_vector(fvec))
             base_1x2_list.append((p1_m, px_m, p2_m))
@@ -971,7 +1000,7 @@ def train_and_persist_ml_ensemble(conn=None, external_matches=None) -> dict:
     )[:8]
 
     bundle = {
-        "version": "20.0-NeuralGBDT",
+        "version": "37.0-NeuralGBDT-F13",
         "feature_names": FEATURE_NAMES,
         "stack_weights": {"w_shin": best_w[0], "w_softmax": best_w[1], "w_gbdt": best_w[2]},
         "softmax_1x2": final_soft.to_dict(),
@@ -1014,8 +1043,13 @@ def _hydrate_bundle(raw_bundle: dict, metrics: dict = None) -> dict:
     for mk, cfg in (raw_bundle.get("binary_specialists") or {}).items():
         spec = ResidualBinarySpecialist.from_dict(cfg)
         bins[mk] = (spec, float(cfg.get("blend_alpha", 0.5)))
+    n_feat_saved = int(soft.W.shape[0]) if hasattr(soft, "W") and soft.W is not None else len(FEATURE_NAMES)
+    saved_fnames = list(raw_bundle.get("feature_names") or FEATURE_NAMES[:n_feat_saved])
+    if len(saved_fnames) != n_feat_saved:
+        saved_fnames = list(FEATURE_NAMES[:n_feat_saved])
     return {
         "version": raw_bundle.get("version", "20.0"),
+        "feature_names": saved_fnames,
         "stack_weights": raw_bundle.get("stack_weights") or {"w_shin": 0.5, "w_softmax": 0.3, "w_gbdt": 0.2},
         "softmax_1x2": soft,
         "gbdt_1x2": gbdt,
@@ -1059,7 +1093,8 @@ def predict_match_ml(feat_dict: dict, shin_1x2: tuple, base_binary: dict = None)
     if ens is None:
         return {"used_ml": False, "p1": shin_1x2[0], "px": shin_1x2[1], "p2": shin_1x2[2], "binary": dict(base_binary)}
 
-    x_vec = build_feature_vector(feat_dict)
+    fnames_use = ens.get("feature_names") or FEATURE_NAMES
+    x_vec = np.array([float(feat_dict.get(k, 0.0) or 0.0) for k in fnames_use], dtype=np.float64)
     X1 = x_vec.reshape(1, -1)
     B1 = np.array([[max(1e-4, shin_1x2[0]), max(1e-4, shin_1x2[1]), max(1e-4, shin_1x2[2])]], dtype=np.float64)
     B1 /= np.sum(B1)
