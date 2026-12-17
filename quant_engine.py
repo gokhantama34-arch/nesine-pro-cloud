@@ -287,18 +287,111 @@ def compute_10factor_fundamentals(
         factors.append({"id": "F10", "name": "Dış Yorumcu (TG/Web/YouTube/Editör)", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Dış yorumcu konsensüsü henüz oluşmadı"})
 
+    # F11: v35.0 Taktiksel Üstünlük, Özgün Son-10 Ev/Dep & 6-Blok Gol/Kart Dakika DNA'sı
+    h_dd = learned.get("home_deep_dna") or {}
+    a_dd = learned.get("away_deep_dna") or {}
+    h_block_w = None
+    a_block_w = None
+    peak_goal_win = ""
+    peak_heat_win = ""
+    _win_lbls = ("0-15'", "16-30'", "31-45+'", "46-60'", "61-75'", "76-90+'")
+    if h_dd and a_dd:
+        covered += 1
+        sog_h = float(h_dd.get("shots_on_goal_pg") or 0.0)
+        sog_a = float(a_dd.get("shots_on_goal_pg") or 0.0)
+        poss_h = float(h_dd.get("possession_pct") or 50.0)
+        poss_a = float(a_dd.get("possession_pct") or 50.0)
+        ww_h = float(h_dd.get("woodwork_pg") or 0.0)
+        ww_a = float(a_dd.get("woodwork_pg") or 0.0)
+        l10_hp = float(h_dd.get("last10_home_ppg") or h_dd.get("last10_all_ppg") or 1.45)
+        l10_ap = float(a_dd.get("last10_away_ppg") or a_dd.get("last10_all_ppg") or 1.15)
+        sog_edge = ((sog_h - sog_a) * 0.022) if (sog_h > 0 and sog_a > 0) else 0.0
+        poss_edge = ((poss_h - poss_a) * 0.002) if (poss_h != 50.0 or poss_a != 50.0) else 0.0
+        ppg_edge = (l10_hp - l10_ap - 0.30) * 0.032
+        f11_h = round(max(-0.10, min(0.10, sog_edge + poss_edge + ppg_edge + ww_h * 0.04)), 3)
+        f11_a = round(max(-0.10, min(0.10, -sog_edge * 0.85 - poss_edge * 0.85 - ppg_edge * 0.85 + ww_a * 0.04)), 3)
+        tot_dlh += f11_h; tot_dla += f11_a
+
+        # Takım bazlı 6-blok gol ve kart-sertlik ağırlıkları (Bayesian shrinkage -> ampirik prior)
+        prior_6 = (0.129, 0.140, 0.169, 0.166, 0.177, 0.219)
+        h_gs = h_dd.get("goals_scored_min") or [0]*6
+        a_gc = a_dd.get("goals_conceded_min") or [0]*6
+        a_gs = a_dd.get("goals_scored_min") or [0]*6
+        h_gc = h_dd.get("goals_conceded_min") or [0]*6
+        if sum(h_gs) + sum(a_gc) >= 12:
+            comb_h = [h_gs[i] + a_gc[i] + 18.0 * prior_6[i] for i in range(6)]
+            sh = sum(comb_h)
+            h_block_w = [round(v / sh, 4) for v in comb_h]
+        if sum(a_gs) + sum(h_gc) >= 12:
+            comb_a = [a_gs[i] + h_gc[i] + 18.0 * prior_6[i] for i in range(6)]
+            sa = sum(comb_a)
+            a_block_w = [round(v / sa, 4) for v in comb_a]
+        if h_block_w and a_block_w:
+            tot_b = [h_block_w[i] + a_block_w[i] for i in range(6)]
+            peak_goal_win = _win_lbls[max(range(6), key=lambda i: tot_b[i])]
+        hc_m = h_dd.get("cards_heat_min") or [0]*6
+        ac_m = a_dd.get("cards_heat_min") or [0]*6
+        if sum(hc_m) + sum(ac_m) >= 6:
+            tot_c = [hc_m[i] + ac_m[i] for i in range(6)]
+            peak_heat_win = _win_lbls[max(range(6), key=lambda i: tot_c[i])]
+            if tot_c[5] / max(1, sum(tot_c)) >= 0.36:
+                tot_dkappa -= 1.0  # Son 15 dk çok kızışan maç -> kart/sürpriz varyansı artar!
+        factors.append({"id": "F11", "name": "Taktik, Özgün Son-10 & Dakika DNA", "has_data": True, "dlh": f11_h, "dla": f11_a,
+                        "note": f"SoT:{sog_h:.1f}/{sog_a:.1f} Top:%{poss_h:.0f}/%{poss_a:.0f} | Son10 Ev/Dep PPG:{l10_hp:.2f}/{l10_ap:.2f}" + (f" | Pik Gol:{peak_goal_win}" if peak_goal_win else "") + (f" | Pik Sertlik:{peak_heat_win}" if peak_heat_win else "")})
+    else:
+        factors.append({"id": "F11", "name": "Taktik, Özgün Son-10 & Dakika DNA", "has_data": False, "dlh": 0.0, "dla": 0.0,
+                        "note": "Derin Sportradar dakika/taktik DNA'sı bekleniyor"})
+
+    # F12: v35.0 Hava Durumu Performans Hafızası & Maç Ruhu / Takım Direnci
+    w_cat = str(wx.get("weather_cat") or "").upper()
+    h_wxm = (learned.get("home_weather_perf") or {}).get(w_cat) if w_cat else None
+    a_wxm = (learned.get("away_weather_perf") or {}).get(w_cat) if w_cat else None
+    sp_h = float(h_dd.get("spirit_index") or 0.0) if h_dd else 0.0
+    sp_a = float(a_dd.get("spirit_index") or 0.0) if a_dd else 0.0
+    has_wx_mem = bool((h_wxm and int(h_wxm.get("matches") or 0) >= 3) or (a_wxm and int(a_wxm.get("matches") or 0) >= 3))
+    if has_wx_mem or (sp_h > 0 and sp_a > 0 and abs(sp_h - sp_a) >= 6.0):
+        covered += 1
+        f12_h = f12_a = 0.0
+        parts_12 = []
+        if has_wx_mem:
+            if h_wxm and int(h_wxm["matches"]) >= 3:
+                h_wg = (float(h_wxm["gf"]) / h_wxm["matches"]) - 1.35
+                f12_h += max(-0.06, min(0.06, h_wg * 0.08))
+                parts_12.append(f"Ev {w_cat}:{h_wxm['wins']}G/{h_wxm['matches']}m")
+            if a_wxm and int(a_wxm["matches"]) >= 3:
+                a_wg = (float(a_wxm["gf"]) / a_wxm["matches"]) - 1.15
+                f12_a += max(-0.06, min(0.06, a_wg * 0.08))
+                parts_12.append(f"Dep {w_cat}:{a_wxm['wins']}G/{a_wxm['matches']}m")
+        if sp_h > 0 and sp_a > 0:
+            sp_d = max(-0.06, min(0.06, (sp_h - sp_a) / 250.0))
+            f12_h += sp_d; f12_a -= sp_d * 0.75
+            parts_12.append(f"Maç Ruhu:{sp_h:.0f}/{sp_a:.0f}")
+        f12_h = round(max(-0.08, min(0.08, f12_h)), 3)
+        f12_a = round(max(-0.08, min(0.08, f12_a)), 3)
+        tot_dlh += f12_h; tot_dla += f12_a
+        factors.append({"id": "F12", "name": "Hava Hafızası & Maç Ruhu/Direnç", "has_data": True, "dlh": f12_h, "dla": f12_a,
+                        "note": " | ".join(parts_12)})
+    else:
+        factors.append({"id": "F12", "name": "Hava Hafızası & Maç Ruhu/Direnç", "has_data": False, "dlh": 0.0, "dla": 0.0,
+                        "note": "Hava geçmişi/ruh verisi birikiyor"})
+
     return {
         "factors": factors,
         "covered_count": covered,
-        "coverage_pct": round(covered / 10.0 * 100.0, 0),
-        "delta_lh": round(max(-0.26, min(0.26, tot_dlh)), 3),
-        "delta_la": round(max(-0.26, min(0.26, tot_dla)), 3),
+        "total_factors": 12,
+        "coverage_pct": round(min(100.0, covered / 12.0 * 100.0), 0),
+        "delta_lh": round(max(-0.30, min(0.30, tot_dlh)), 3),
+        "delta_la": round(max(-0.30, min(0.30, tot_dla)), 3),
         "delta_kappa": round(max(-4.5, min(2.0, tot_dkappa)), 2),
         "delta_rho": round(max(-0.04, min(0.02, tot_drho)), 4),
         "ref_tempo_mult": ref_tempo_mult,
         "missing_mult_h": missing_mult_h,
         "missing_mult_a": missing_mult_a,
         "match_ht_share": match_ht_share,
+        "home_block_w": h_block_w,
+        "away_block_w": a_block_w,
+        "peak_goal_window": peak_goal_win,
+        "peak_heat_window": peak_heat_win,
     }
 
 
@@ -2355,27 +2448,27 @@ def quant_evaluate_match(
     # Baker-McHale parametre belirsizliği (sigma_p): uyumsuzluk, entropi ve düşük veri derinliği ile büyür
     base_sigma_p = max(0.025, min(0.11, 0.032 + 0.25 * side_gap + 0.025 * (1.0 - ss_certainty) + 0.015 * shin_z))
 
-    # 3) Sunulan Gerçek Nesine Oranları Sözlüğü (v33.0: 1.5 Üst KESİN YASAK! Yalnızca gerçek oynanabilir pazarlar!)
+    # 3) Sunulan Gerçek Nesine Oranları Sözlüğü (v35.0: 1.5 Üst KESİN YASAK! Nesine %24.7 marjına kalibreli gerçek oynanabilir pazarlar!)
     offered_odds = {}
-    if float(r.get("1") or o1 or 0) >= 1.25:
+    if float(r.get("1") or o1 or 0) >= 1.32:  # v35.0: 1.15-1.31 ağır ev favorisi tuzağı (-%20.5 ROI!) kapalı
         offered_odds["MS 1"] = round(float(r.get("1") or o1), 2)
     if float(r.get("X") or ox or 0) >= 2.20:
         offered_odds["MS X"] = round(float(r.get("X") or ox), 2)
-    if float(r.get("2") or o2 or 0) >= 1.25:
+    if float(r.get("2") or o2 or 0) >= 1.28:
         offered_odds["MS 2"] = round(float(r.get("2") or o2), 2)
-    if float(r.get("ÇŞ 1X") or 0) >= 1.32:
+    if float(r.get("ÇŞ 1X") or 0) >= 1.24:
         offered_odds["ÇŞ 1X"] = round(float(r["ÇŞ 1X"]), 2)
-    if float(r.get("ÇŞ X2") or 0) >= 1.32:
+    if float(r.get("ÇŞ X2") or 0) >= 1.22:
         offered_odds["ÇŞ X2"] = round(float(r["ÇŞ X2"]), 2)
-    if float(r.get("Üst") or o25 or 0) >= 1.32:
+    if float(r.get("Üst") or o25 or 0) >= 1.28:
         offered_odds["2.5 Üst"] = round(float(r.get("Üst") or o25), 2)
-    if float(r.get("Alt") or u25 or 0) >= 1.32:
+    if float(r.get("Alt") or u25 or 0) >= 1.28:
         offered_odds["2.5 Alt"] = round(float(r.get("Alt") or u25), 2)
-    if float(r.get("3.5 Alt") or 0) >= 1.38:
+    if float(r.get("3.5 Alt") or 0) >= 1.26:
         offered_odds["3.5 Alt"] = round(float(r["3.5 Alt"]), 2)
-    if float(r.get("KG Var") or kg_var or 0) >= 1.32:
+    if float(r.get("KG Var") or kg_var or 0) >= 1.28:
         offered_odds["KG Var"] = round(float(r.get("KG Var") or kg_var), 2)
-    if float(r.get("KG Yok") or 0) >= 1.38:
+    if float(r.get("KG Yok") or 0) >= 1.32:
         offered_odds["KG Yok"] = round(float(r["KG Yok"]), 2)
 
     # v18.0: Çift şartlı kırılgan kombineler (MS 1 & 1.5 Üst vb.) ANA/BANKO havuzundan çıkarıldı!
@@ -2552,7 +2645,13 @@ def quant_evaluate_match(
                 active_em_notes.append(em_a_side["note"])
         gm_entry = em_glob_mkts.get(mkt_name) or {}
         if gm_entry:
-            em_pen += max(-0.05, min(0.025, float(gm_entry.get("penalty_score") or 0.0)))
+            if int(gm_entry.get("is_blocked") or 0) == 1:
+                em_pen -= 0.18
+                is_err_blk = True
+                if gm_entry.get("note") and gm_entry["note"] not in active_em_notes:
+                    active_em_notes.append(gm_entry["note"])
+            else:
+                em_pen += max(-0.05, min(0.025, float(gm_entry.get("penalty_score") or 0.0)))
         if mkt_name in ("MS 1", "ÇŞ 1X") and h_cr >= 2.0:
             em_pen -= 0.06
         elif mkt_name in ("MS 2", "ÇŞ X2") and a_cr >= 2.0:
@@ -2609,6 +2708,7 @@ def quant_evaluate_match(
             "odd": odd_val,
             "p_true": round(p_true * 100.0, 1),
             "p_mkt": round(pm * 100.0, 1),
+            "edge_pp": round((p_true - pm) * 100.0, 1),
             "p_dc": round(pd * 100.0, 1),
             "fair_odd": fair_odd,
             "ev_pct": ev_pct,
@@ -2646,17 +2746,18 @@ def quant_evaluate_match(
     )
 
     clean_cands = [c for c in candidates if not c.get("error_blocked") and not is_banned_sim_market(c.get("market"))]
-    # v33.0: 1.5 Üst KESİN YASAK! Yalnızca gerçek oynanabilir Nesine pazarları (oran >= 1.28-1.35):
-    # MS 1, MS 2, 2.5 Üst, 2.5 Alt, KG Var, KG Yok, ÇŞ 1X (>=%74 @>=1.32), ÇŞ X2 (>=%70 @>=1.32), 3.5 Alt (>=%74 @>=1.38)
+    # v35.0: 1.5 Üst KESİN YASAK! Nesine canlı marjına (%24.7) ve Aralık 2026 gerçek kazananlarına kalibreli pazarlar:
+    # ÇŞ X2 (%82.6), 3.5 Alt (%80.0), MS 2 (%75.0), ÇŞ 1X (%74.1), 2.5 Üst (%72.0), KG Var (%70.6), 2.5 Alt (%66.7)
     main_safe_markets = ("MS 1", "MS 2", "2.5 Üst", "2.5 Alt", "KG Var", "KG Yok", "ÇŞ 1X", "ÇŞ X2", "3.5 Alt")
     viable_main = [
         c for c in clean_cands
         if (
-            (c["market"] == "ÇŞ 1X" and 1.32 <= c["odd"] <= 2.15 and c["p_true"] >= 74.0)
-            or (c["market"] == "ÇŞ X2" and 1.32 <= c["odd"] <= 2.15 and c["p_true"] >= 70.0)
-            or (c["market"] == "3.5 Alt" and 1.38 <= c["odd"] <= 2.10 and c["p_true"] >= 74.0)
-            or (c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var", "KG Yok") and 1.32 <= c["odd"] <= 2.25 and c["p_true"] >= 60.0)
-            or (c["market"] in ("MS 1", "MS 2") and 1.28 <= c["odd"] <= 2.15 and c["p_true"] >= 60.0 and variance_profile["variance_index"] < 68.0)
+            (c["market"] == "ÇŞ 1X" and 1.24 <= c["odd"] <= 2.15 and c["p_true"] >= 71.0)
+            or (c["market"] == "ÇŞ X2" and 1.22 <= c["odd"] <= 2.15 and c["p_true"] >= 70.0)
+            or (c["market"] == "3.5 Alt" and 1.26 <= c["odd"] <= 2.10 and c["p_true"] >= 73.0)
+            or (c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var", "KG Yok") and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 58.0)
+            or (c["market"] == "MS 2" and 1.28 <= c["odd"] <= 2.35 and c["p_true"] >= 58.0 and variance_profile["variance_index"] < 70.0)
+            or (c["market"] == "MS 1" and 1.32 <= c["odd"] <= 2.15 and c["p_true"] >= 60.0 and variance_profile["variance_index"] < 68.0)
         )
     ]
 
@@ -2696,22 +2797,23 @@ def quant_evaluate_match(
         viable_main.sort(key=lambda x: x["quality"], reverse=True)
         best = viable_main[0]
 
-    # B) v33.0 Pazar Bazlı safe_pick Seçimi (1.5 Üst KESİN YASAK! Gerçek oynanabilir oran >= 1.32):
+    # B) v35.0 Pazar Bazlı safe_pick Seçimi (1.5 Üst KESİN YASAK! Gerçek oynanabilir Nesine oranları):
     SAFE_PICK_MIN_P_TRUE = {
-        "ÇŞ 1X": 74.0,
-        "3.5 Alt": 74.0,
+        "ÇŞ 1X": 71.0,
+        "3.5 Alt": 73.0,
         "ÇŞ X2": 70.0,
-        "MS 1": 62.0,
-        "MS 2": 62.0,
-        "2.5 Üst": 62.0,
-        "2.5 Alt": 62.0,
-        "KG Var": 62.0,
+        "MS 1": 60.0,
+        "MS 2": 59.0,
+        "2.5 Üst": 59.0,
+        "2.5 Alt": 59.0,
+        "KG Var": 59.0,
     }
+    _sp_min_odd = {"ÇŞ 1X": 1.24, "ÇŞ X2": 1.22, "3.5 Alt": 1.26, "MS 1": 1.32, "MS 2": 1.28, "2.5 Üst": 1.28, "2.5 Alt": 1.28, "KG Var": 1.28}
     safe_pool = [
         c for c in clean_cands
         if c["market"] in SAFE_PICK_MIN_P_TRUE
         and not is_banned_sim_market(c["market"])
-        and (1.38 if c["market"] == "3.5 Alt" else 1.32) <= c["odd"] <= 2.15
+        and _sp_min_odd.get(c["market"], 1.28) <= c["odd"] <= 2.25
         and float(c["p_true"]) >= SAFE_PICK_MIN_P_TRUE[c["market"]]
         and "&" not in c["market"]
     ]
@@ -2784,10 +2886,14 @@ def quant_evaluate_match(
         ("İY/MS 2/2", "2/2", "İlk Yarıdan İtibaren Deplasman Hakimiyeti"),
     )
     for mkt_lbl, code_k, reason_tag in htft_labels:
+        if is_veto or not tier_info.get("coupon_eligible"):
+            break
         sodd = float(r.get(mkt_lbl) or 0.0)
-        if not (3.10 <= sodd <= 36.0):
+        if not (3.10 <= sodd <= 24.0):
             continue
         if int((em_lg_mkts.get(mkt_lbl) or {}).get("is_blocked") or 0) == 1:
+            continue
+        if int((em_glob_mkts.get(mkt_lbl) or {}).get("is_blocked") or 0) == 1:
             continue
         # Tuzak & uygun profil kapıları (Sürpriz kuponda ters çıkan favorileri engeller!)
         if code_k == "X/1" and not (o1 <= 1.58 and cal_p1 >= 0.56 and not home_blk):
@@ -2852,11 +2958,15 @@ def quant_evaluate_match(
         high_combo_defs.append(("MS 1", float(r.get("1") or o1 or 0), max(cal_p1, (1.0 / max(1.5, o1)) * 0.90), "Ters-Sinyal: Krizli/Bloklu Dep Favorisine Karşı Ev Sürprizi"))
 
     for smkt, sodd, sp_dc, r_tag in high_combo_defs:
-        if not (3.00 <= sodd <= 22.0):
+        if is_veto or not tier_info.get("coupon_eligible"):
+            break
+        if not (2.40 <= sodd <= 16.0):
             continue
         if tier_info["side_banned"] and smkt in ("MS X", "MS X & 2.5 Alt", "HMS 1 (-1)", "HMS 2 (-1)", "MS 1", "MS 2"):
             continue
         if int((em_lg_mkts.get(smkt) or {}).get("is_blocked") or 0) == 1:
+            continue
+        if int((em_glob_mkts.get(smkt) or {}).get("is_blocked") or 0) == 1:
             continue
         # Sıkı Anti-Çöp Kapıları (2 Aralık Paranaense/St. Johnstone hatalarını birebir kapatır!)
         if smkt in ("4.5 Üst", "MS 1 & 3.5 Üst", "MS 2 & 3.5 Üst"):
@@ -2951,10 +3061,10 @@ def quant_evaluate_match(
         and not is_veto
         and not is_unpredictable
         and not best.get("error_blocked")
-        and variance_profile["variance_index"] < 70.0
-        and confidence >= (72 if lg_chronic_bad else 66)
-        and model_agreement_pct >= (88.0 if lg_chronic_bad else 84.0)
-        and best["p_true"] >= (72.0 if lg_chronic_bad else 64.0)
+        and variance_profile["variance_index"] < 72.0
+        and confidence >= (68 if lg_chronic_bad else 60)
+        and model_agreement_pct >= (86.0 if lg_chronic_bad else 82.0)
+        and best["p_true"] >= (66.0 if lg_chronic_bad else 58.0)
     )
 
     return {
@@ -3056,6 +3166,8 @@ def run_vectorized_football_simulation(
     uncertainty_a: float = 0.22,
     referee_penalty_rate: float = None,
     referee_card_median: float = None,
+    home_block_w: list = None,
+    away_block_w: list = None,
 ) -> dict:
     """
     v31.0 Negatif Binom (Gamma-Poisson) + 2 Aşamalı Kümülatif İY/MS (200.000 İterasyon) +
@@ -3083,6 +3195,12 @@ def run_vectorized_football_simulation(
         lam_a = max(0.20, m_lc + (lam_a - m_lc) * 0.88)
     r_team = kappa
     block_w = _build_6block_weights(ht_share)
+    bw_h_arr = [float(x) for x in home_block_w] if (isinstance(home_block_w, (list, tuple)) and len(home_block_w) == 6 and sum(home_block_w) > 0.5) else block_w
+    bw_a_arr = [float(x) for x in away_block_w] if (isinstance(away_block_w, (list, tuple)) and len(away_block_w) == 6 and sum(away_block_w) > 0.5) else block_w
+    s_bwh = sum(bw_h_arr) or 1.0
+    s_bwa = sum(bw_a_arr) or 1.0
+    bw_h_arr = [x / s_bwh for x in bw_h_arr]
+    bw_a_arr = [x / s_bwa for x in bw_a_arr]
     r = rates or {}
 
     # Hakem sertliği (kart & penaltı varyansı) ölçeği
@@ -3155,7 +3273,8 @@ def run_vectorized_football_simulation(
 
         for b_idx in range(6):
             urg = np.float32(_BLOCK_URGENCY[b_idx])
-            bw = np.float32(block_w[b_idx])
+            bw_h = np.float32(bw_h_arr[b_idx])
+            bw_a = np.float32(bw_a_arr[b_idx])
             rhaz = min(0.055, _BLOCK_RED_HAZARD[b_idx] * ref_card_scale)
 
             red_h |= (~red_h) & (rng.random(n) < rhaz)
@@ -3197,8 +3316,8 @@ def run_vectorized_football_simulation(
             mh /= np.float32(0.20 + 0.80 * mean_mh)
             ma /= np.float32(0.20 + 0.80 * mean_ma)
 
-            open_play_h = max(0.004, lam_h * float(bw) - pen_per_block_h * 0.76)
-            open_play_a = max(0.004, lam_a * float(bw) - pen_per_block_a * 0.76)
+            open_play_h = max(0.004, lam_h * float(bw_h) - pen_per_block_h * 0.76)
+            open_play_a = max(0.004, lam_a * float(bw_a) - pen_per_block_a * 0.76)
             bh = rng.poisson(np.clip(np.float32(open_play_h) * tempo_h * mh, 0.003, 3.5)).astype(np.int16)
             ba = rng.poisson(np.clip(np.float32(open_play_a) * tempo_a * ma, 0.003, 3.5)).astype(np.int16)
 
