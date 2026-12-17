@@ -1673,11 +1673,15 @@ def refresh_learning_snapshot():
         pass
 
     mined_sigs = {}
+    miner_sig_cal = {}
     try:
         c.execute("SELECT * FROM mined_team_signals")
         for r in c.fetchall():
             d = dict(r)
             mined_sigs[(d["team_key"], str(d.get("sport") or "FOOTBALL").upper())] = d
+        c.execute("SELECT signal_key, learned_mult FROM miner_signal_calibration")
+        for r in c.fetchall():
+            miner_sig_cal[str(r[0])] = max(0.25, min(1.65, float(r[1] or 1.0)))
     except Exception:
         pass
 
@@ -1705,6 +1709,7 @@ def refresh_learning_snapshot():
         _MEMORY_SNAPSHOT["team_deep_dna"] = deep_dna
         _MEMORY_SNAPSHOT["team_weather_perf"] = wx_perf
         _MEMORY_SNAPSHOT["mined_team_signals"] = mined_sigs
+        _MEMORY_SNAPSHOT["miner_signal_cal"] = miner_sig_cal
         _MEMORY_SNAPSHOT["system_meta"] = sys_meta
         _MEMORY_SNAPSHOT["last_cycle_report"]["total_learned_matches"] = max(tot_learned, hist_corpus, cloud_learned)
         _MEMORY_SNAPSHOT["last_cycle_report"]["historical_corpus_matches"] = hist_corpus
@@ -1826,6 +1831,7 @@ def get_learned_insights_for_match(league: str, home: str, away: str):
         "away_weather_perf": a_wxp,
         "home_mined_signals": h_mined,
         "away_mined_signals": a_mined,
+        "miner_signal_cal": _MEMORY_SNAPSHOT.get("miner_signal_cal") or {},
         "league_rich": lg_rich,
         "home_profile": h_prof,
         "away_profile": a_prof,
@@ -2285,6 +2291,11 @@ def bulk_record_bulletin_simulations(records: list) -> int:
         elite_i = 1 if rec.get("is_elite") else 0
         apred_s = str(rec.get("analysis_pred") or "")
         aodds_f = float(rec.get("analysis_odds") or 0.0)
+        f13_dlh_v = float(rec.get("f13_dlh") or 0.0)
+        f13_dla_v = float(rec.get("f13_dla") or 0.0)
+        f13_note_s = str(rec.get("f13_note") or "")[:240]
+        f13_srcs_s = str(rec.get("f13_source_keys") or "")[:240]
+        f13_tags_s = str(rec.get("f13_signal_tags") or "")[:200]
 
         if st == "PENDING":
             to_update.append((
@@ -2295,6 +2306,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
                 web_cnt_s, web_flag_s, triple_tier_s,
                 mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
                 mc_xx, mc_1x, mc_2x, dr_tier, dr_mkt,
+                f13_dlh_v, f13_dla_v, f13_note_s, f13_srcs_s, f13_tags_s,
                 verd_s, side_s, elite_i, apred_s, apred_s, aodds_f, aodds_f,
                 mkey,
             ))
@@ -2312,6 +2324,7 @@ def bulk_record_bulletin_simulations(records: list) -> int:
             web_cnt_s, web_flag_s, triple_tier_s,
             mc_h, mc_d, mc_a, mc_o25, mc_u35, mc_bt, mc_o15, mc_ht05,
             mc_xx, mc_1x, mc_2x, dr_tier, dr_mkt,
+            f13_dlh_v, f13_dla_v, f13_note_s, f13_srcs_s, f13_tags_s,
             verd_s, side_s, "FULL_BULLETIN", elite_i, apred_s, aodds_f,
         ))
 
@@ -2332,8 +2345,9 @@ def bulk_record_bulletin_simulations(records: list) -> int:
              mc_home_pct, mc_draw_pct, mc_away_pct, mc_over25_pct, mc_under35_pct, mc_btts_pct,
              mc_over15_pct, mc_ht05_pct,
              mc_xx_pct, mc_1x_pct, mc_2x_pct, draw_radar_tier, draw_radar_market,
+             f13_dlh, f13_dla, f13_note, f13_source_keys, f13_signal_tags,
              sim_verdict, predicted_side, source_type, is_elite, analysis_pred, analysis_odds, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""", to_insert)
     if to_update:
         c.executemany("""UPDATE simulation_logs
             SET brid = COALESCE(NULLIF(?, ''), brid),
@@ -2375,6 +2389,12 @@ def bulk_record_bulletin_simulations(records: list) -> int:
                 mc_2x_pct = ?,
                 draw_radar_tier = ?,
                 draw_radar_market = ?,
+                f13_dlh = ?,
+                f13_dla = ?,
+                f13_note = ?,
+                f13_source_keys = ?,
+                f13_signal_tags = ?,
+                f13_evaluated = 0,
                 sim_verdict = ?,
                 predicted_side = ?,
                 is_elite = ?,
@@ -2962,7 +2982,9 @@ def run_simulation_postmortem_autopsy(conn=None) -> dict:
     unautopsied = c.execute("""
         SELECT s.id, s.match_date, s.league, s.home_team, s.away_team,
                s.sim_verdict, s.analysis_pred, s.featured_score, s.actual_score,
-               s.sim_home_xg, s.sim_away_xg, s.verdict_won, s.analysis_won, s.xg_mae
+               s.sim_home_xg, s.sim_away_xg, s.verdict_won, s.analysis_won, s.xg_mae,
+               COALESCE(s.f13_dlh, 0.0) AS f13_dlh, COALESCE(s.f13_dla, 0.0) AS f13_dla,
+               COALESCE(s.f13_note, '') AS f13_note
         FROM simulation_logs s
         LEFT JOIN sim_autopsy_log a ON a.sim_log_id = s.id
         WHERE s.status='VERIFIED'
@@ -3036,19 +3058,34 @@ def run_simulation_postmortem_autopsy(conn=None) -> dict:
             rc = f"Simülasyon xG ({sh:.2f}-{sa:.2f}) ile gerçek skor ({r['actual_score']}) arasında {mae:.2f} sapma."
             ca = "Empirical-Bayes lig bias & kalibrasyon eğrisi güncellendi."
 
+        f13_verd = ""
+        try:
+            _fdh = float(r["f13_dlh"] or 0.0)
+            _fda = float(r["f13_dla"] or 0.0)
+            if abs(_fdh) > 0.004 or abs(_fda) > 0.004:
+                from data_miner import evaluate_f13_match_impact
+                _imp = evaluate_f13_match_impact(sh, sa, _fdh, _fda, act_hg, act_ag)
+                f13_verd = _imp.get("verdict") or ""
+                if f13_verd == "HELPED":
+                    ca += f" | F13 Veri Ağı ({_fdh:+.2f}/{_fda:+.2f}): DOĞRU YÖN (HELPED)."
+                elif f13_verd == "HURT":
+                    ca += f" | F13 Veri Ağı ({_fdh:+.2f}/{_fda:+.2f}): YANILTTI (HURT) — kaynak ağırlığı kalibre edildi."
+        except Exception:
+            f13_verd = ""
+
         sev = "HIGH" if (mae >= 1.50 or (vw == 0 and aw_f == 0)) else "MEDIUM"
         new_records.append((
             r["id"], str(r["match_date"] or "")[:10], lg_nm, hm_nm, aw_nm,
             str(r["sim_verdict"] or ""), str(r["analysis_pred"] or ""), f_sc, str(r["actual_score"]),
-            sh, sa, act_hg, act_ag, etype, sev, rc, ca
+            sh, sa, act_hg, act_ag, etype, sev, rc, ca, f13_verd
         ))
 
     if new_records:
         c.executemany("""INSERT OR IGNORE INTO sim_autopsy_log
             (sim_log_id, match_date, league, home_team, away_team, sim_verdict, analysis_pred,
              featured_score, actual_score, sim_home_xg, sim_away_xg, actual_hg, actual_ag,
-             error_type, severity, root_cause, corrective_action)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", new_records)
+             error_type, severity, root_cause, corrective_action, f13_verdict)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", new_records)
 
     # Tekrarlayan hata örüntülerini özetle (`sim_error_patterns`)
     pat_agg = {}
