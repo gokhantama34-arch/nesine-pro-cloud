@@ -30,6 +30,7 @@ import datetime
 import hashlib
 import html as html_lib
 import json
+import math
 import os
 import re
 import ssl
@@ -723,7 +724,7 @@ def rebuild_mined_team_signals(conn=None, hours_window: int = 96) -> int:
             st = agg.setdefault((tk, sp), {
                 "name": tn, "inj_att": 0.0, "inj_def": 0.0, "inj_gk": 0, "inj_ret": 0.0,
                 "rot": 0.0, "nc": 0, "crisis": 0.0, "surge": 0.0, "press": 0.0, "low": 0.0,
-                "ref": 0.0, "cnt": 0, "sent_sum": 0.0, "mkts": {}, "top_hl": "", "top_q": -1.0,
+                "ref": 0.0, "cnt": 0, "sent_sum": 0.0, "mkts": {}, "srcs": {}, "top_hl": "", "top_q": -1.0,
             })
             st["cnt"] += 1
             st["sent_sum"] += sent * (eff_w if is_focused else tw * 0.25)
@@ -739,6 +740,10 @@ def rebuild_mined_team_signals(conn=None, hours_window: int = 96) -> int:
                 st["top_q"] = hl_score
                 st["top_hl"] = str(r["title"] or "")[:180]
             if is_focused and not is_opp_mention:
+                if is_action_sig:
+                    sk_raw = str(r["source_key"] or "").strip()
+                    if sk_raw and not sk_raw.startswith(("dm_match_", "wi_", "tg_")):
+                        st["srcs"][sk_raw] = st["srcs"].get(sk_raw, 0.0) + eff_w
                 if sig == "INJURY_ATT": st["inj_att"] += eff_w
                 elif sig == "INJURY_DEF": st["inj_def"] += eff_w
                 elif sig == "INJURY_GK" and n_ents == 1: st["inj_gk"] = 1
@@ -759,6 +764,7 @@ def rebuild_mined_team_signals(conn=None, hours_window: int = 96) -> int:
         top_m, top_v = "", 0
         if st["mkts"]:
             top_m, top_v = max(st["mkts"].items(), key=lambda kv: kv[1])
+        top_srcs = ",".join([k for k, _ in sorted(st["srcs"].items(), key=lambda kv: kv[1], reverse=True)[:5]])
         out_rows.append((
             tk, sp, st["name"],
             round(min(5.0, st["inj_att"]), 2), round(min(5.0, st["inj_def"]), 2), st["inj_gk"],
@@ -767,19 +773,208 @@ def rebuild_mined_team_signals(conn=None, hours_window: int = 96) -> int:
             round(min(5.0, st["press"]), 2), round(min(5.0, st["low"]), 2),
             round(min(5.0, st["ref"]), 2), st["cnt"],
             round(max(-1.0, min(1.0, st["sent_sum"] / max(1, st["cnt"]))), 2),
-            top_m, top_v, st["top_hl"],
+            top_m, top_v, st["top_hl"], top_srcs,
         ))
     if out_rows:
         c.executemany("""INSERT OR REPLACE INTO mined_team_signals (
             team_key, sport, team_name, injury_att_score, injury_def_score, injury_gk_flag,
             injury_return_score, rotation_risk, new_coach_flag, crisis_score, surge_score,
             press_score, low_block_score, referee_heat, mention_count_72h, avg_sentiment,
-            top_pick_market, top_pick_votes, top_headline, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", out_rows)
+            top_pick_market, top_pick_votes, top_headline, top_source_keys, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", out_rows)
     if close_after:
         conn.commit()
         conn.close()
     return len(out_rows)
+
+
+def _poisson_1x2_probs(lh: float, la: float) -> tuple:
+    """Saf Python 9x9 Poisson 1X2 olasılıkları (Android/PC/Bulut uyumlu, sıfır dış bağımlılık)."""
+    lh = max(0.08, min(6.0, float(lh)))
+    la = max(0.08, min(6.0, float(la)))
+    eh = math.exp(-lh)
+    ea = math.exp(-la)
+    ph = [eh]
+    pa = [ea]
+    for k in range(1, 9):
+        ph.append(ph[-1] * lh / k)
+        pa.append(pa[-1] * la / k)
+    p1 = px = p2 = 0.0
+    for i in range(9):
+        for j in range(9):
+            p = ph[i] * pa[j]
+            if i > j:
+                p1 += p
+            elif i == j:
+                px += p
+            else:
+                p2 += p
+    s = max(1e-9, p1 + px + p2)
+    return p1 / s, px / s, p2 / s
+
+
+def evaluate_f13_match_impact(sim_h: float, sim_a: float, f13_dlh: float, f13_dla: float, act_hg: int, act_ag: int) -> dict:
+    """
+    Karşı-olgusal (counterfactual) F13 değerlendirmesi:
+    F13 uygulanmış xG ile F13'süz taban xG'nin gerçek skora karşı Poisson NLL ve 1X2 Brier farkını ölçer.
+    Negatif delta = F13 modeli iyileştirdi (HELPED); pozitif delta = yanılttı (HURT).
+    """
+    dlh = float(f13_dlh or 0.0)
+    dla = float(f13_dla or 0.0)
+    if abs(dlh) <= 0.004 and abs(dla) <= 0.004:
+        return {"verdict": "", "nll_delta": 0.0, "brier_delta": 0.0}
+    sh = max(0.15, float(sim_h or 1.35))
+    sa = max(0.15, float(sim_a or 1.05))
+    bh = max(0.15, sh - dlh)
+    ba = max(0.15, sa - dla)
+    hg = max(0, int(act_hg))
+    ag = max(0, int(act_ag))
+    nll_w = (sh - hg * math.log(sh)) + (sa - ag * math.log(sa))
+    nll_b = (bh - hg * math.log(bh)) + (ba - ag * math.log(ba))
+    nll_d = round(nll_w - nll_b, 5)
+    y = (1.0, 0.0, 0.0) if hg > ag else ((0.0, 1.0, 0.0) if hg == ag else (0.0, 0.0, 1.0))
+    pw = _poisson_1x2_probs(sh, sa)
+    pb = _poisson_1x2_probs(bh, ba)
+    br_w = sum((pw[i] - y[i]) ** 2 for i in range(3))
+    br_b = sum((pb[i] - y[i]) ** 2 for i in range(3))
+    br_d = round(br_w - br_b, 5)
+    if nll_d <= -0.002 or (br_d <= -0.001 and nll_d <= 0.0):
+        verd = "HELPED"
+    elif nll_d >= 0.002 or (br_d >= 0.001 and nll_d >= 0.0):
+        verd = "HURT"
+    else:
+        verd = "NEUTRAL"
+    return {"verdict": verd, "nll_delta": nll_d, "brier_delta": br_d}
+
+
+def verify_mined_signals_and_update_weights(conn=None) -> dict:
+    """
+    v37.0 Kapalı Öğrenme Doğrulayıcısı:
+    Sonuçlanan (`VERIFIED`) ve F13 katkısı taşıyan `simulation_logs` kayıtlarını karşı-olgusal olarak ölçer:
+    - `sim_autopsy_log.f13_verdict` alanını (`HELPED`/`HURT`/`NEUTRAL`) günceller.
+    - Katkıda bulunan `miner_source_registry` kaynaklarının `trust_weight` değerini Bayesian daraltma
+      (`prior=12`) ile otomatik kalibre eder (`[0.45 .. 1.85]`).
+    - `miner_signal_calibration` tablosunda sinyal tipine göre `learned_mult` (`[0.25 .. 1.65]`, `prior=15`) günceller.
+    """
+    close_after = False
+    if conn is None:
+        init_db()
+        conn = get_conn()
+        close_after = True
+    c = conn.cursor()
+    rows = c.execute("""
+        SELECT id, sim_home_xg, sim_away_xg, actual_score, f13_dlh, f13_dla, f13_source_keys, f13_signal_tags
+        FROM simulation_logs
+        WHERE status='VERIFIED'
+          AND COALESCE(f13_evaluated, 0) = 0
+          AND (ABS(COALESCE(f13_dlh, 0.0)) > 0.004 OR ABS(COALESCE(f13_dla, 0.0)) > 0.004)
+          AND actual_score IS NOT NULL AND INSTR(actual_score, '-') > 0
+        ORDER BY id ASC
+        LIMIT 2000
+    """).fetchall()
+
+    evaluated = helped = hurt = neutral = 0
+    src_deltas = {}  # source_key -> [n, hits, brier_sum]
+    sig_deltas = {}  # signal_key -> [n, helped, hurt, nll_sum]
+    eval_ids = []
+    aut_updates = []
+
+    for r in rows:
+        try:
+            hg, ag = [int(x.strip()) for x in str(r["actual_score"]).split("-")[:2]]
+        except Exception:
+            continue
+        imp = evaluate_f13_match_impact(r["sim_home_xg"], r["sim_away_xg"], r["f13_dlh"], r["f13_dla"], hg, ag)
+        verd = imp["verdict"]
+        if not verd:
+            eval_ids.append((r["id"],))
+            continue
+        evaluated += 1
+        if verd == "HELPED":
+            helped += 1
+        elif verd == "HURT":
+            hurt += 1
+        else:
+            neutral += 1
+        eval_ids.append((r["id"],))
+        aut_updates.append((verd, r["id"]))
+
+        if verd in ("HELPED", "HURT"):
+            hit_v = 1 if verd == "HELPED" else 0
+            s_keys = [k.strip() for k in str(r["f13_source_keys"] or "").split(",") if k.strip()]
+            for sk in s_keys:
+                acc = src_deltas.setdefault(sk, [0, 0, 0.0])
+                acc[0] += 1; acc[1] += hit_v; acc[2] += imp["brier_delta"]
+            t_keys = [k.strip() for k in str(r["f13_signal_tags"] or "").split(",") if k.strip()]
+            for tk in t_keys:
+                acc = sig_deltas.setdefault(tk, [0, 0, 0, 0.0])
+                acc[0] += 1
+                acc[1] += (1 if verd == "HELPED" else 0)
+                acc[2] += (1 if verd == "HURT" else 0)
+                acc[3] += imp["nll_delta"]
+
+    if eval_ids:
+        c.executemany("UPDATE simulation_logs SET f13_evaluated = 1 WHERE id = ?", eval_ids)
+    if aut_updates:
+        try:
+            c.executemany("UPDATE sim_autopsy_log SET f13_verdict = ? WHERE sim_log_id = ? AND COALESCE(f13_verdict, '') = ''", aut_updates)
+        except Exception:
+            pass
+
+    sources_updated = 0
+    for sk, (dn, dh, dbr) in src_deltas.items():
+        cur = c.execute("SELECT eval_count, eval_hits, eval_brier_delta, COALESCE(base_trust_weight, trust_weight, 1.0) FROM miner_source_registry WHERE source_key=?", (sk,)).fetchone()
+        if not cur:
+            continue
+        ec = int(cur[0] or 0) + dn
+        eh = int(cur[1] or 0) + dh
+        eb = float(cur[2] or 0.0) + dbr
+        bw = float(cur[3] or 1.0)
+        prior_n = 12.0
+        rate = (eh + 0.5 * prior_n) / (ec + prior_n)
+        factor = max(0.50, min(1.55, 1.0 + (rate - 0.5) * 1.4))
+        new_tw = round(max(0.45, min(1.85, bw * factor)), 3)
+        c.execute("""UPDATE miner_source_registry
+            SET eval_count=?, eval_hits=?, eval_brier_delta=?, trust_weight=?
+            WHERE source_key=?""", (ec, eh, round(eb, 5), new_tw, sk))
+        sources_updated += 1
+
+    signals_updated = 0
+    for tk, (dn, d_hlp, d_hrt, dnll) in sig_deltas.items():
+        cur = c.execute("SELECT sample_n, helped_n, hurt_n, avg_delta FROM miner_signal_calibration WHERE signal_key=?", (tk,)).fetchone()
+        if cur:
+            sn = int(cur[0] or 0) + dn
+            hn = int(cur[1] or 0) + d_hlp
+            rn = int(cur[2] or 0) + d_hrt
+            ad = ((float(cur[3] or 0.0) * int(cur[0] or 0)) + dnll) / max(1, sn)
+        else:
+            sn, hn, rn, ad = dn, d_hlp, d_hrt, dnll / max(1, dn)
+        prior_s = 15.0
+        rate_s = (hn + 0.5 * prior_s) / (max(1, hn + rn) + prior_s)
+        mult = round(max(0.25, min(1.65, 1.0 + (rate_s - 0.5) * 1.8)), 3)
+        c.execute("""INSERT OR REPLACE INTO miner_signal_calibration
+            (signal_key, sample_n, helped_n, hurt_n, avg_delta, learned_mult, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", (tk, sn, hn, rn, round(ad, 5), mult))
+        signals_updated += 1
+
+    if close_after:
+        conn.commit()
+        conn.close()
+        if evaluated > 0:
+            try:
+                from learning_engine import refresh_learning_snapshot
+                refresh_learning_snapshot()
+            except Exception:
+                pass
+    return {
+        "ok": True,
+        "evaluated_now": evaluated,
+        "helped": helped,
+        "hurt": hurt,
+        "neutral": neutral,
+        "sources_updated": sources_updated,
+        "signals_updated": signals_updated,
+    }
 
 
 def rebuild_mined_fts_index(conn=None) -> int:
@@ -988,11 +1183,12 @@ def run_autonomous_data_mining_cycle(
 
             if not skey.startswith("dm_match_"):
                 c.execute("""INSERT INTO miner_source_registry
-                    (source_key, source_name, channel, sport, lang, url, trust_weight, total_mined, high_signal_cnt,
+                    (source_key, source_name, channel, sport, lang, url, trust_weight, base_trust_weight, total_mined, high_signal_cnt,
                      last_status, last_items, last_elapsed_ms, last_error, last_polled_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(source_key) DO UPDATE SET
                         source_name=excluded.source_name,
+                        base_trust_weight=excluded.base_trust_weight,
                         total_mined=total_mined + excluded.last_items,
                         high_signal_cnt=high_signal_cnt + excluded.high_signal_cnt,
                         last_status=excluded.last_status,
@@ -1000,7 +1196,7 @@ def run_autonomous_data_mining_cycle(
                         last_elapsed_ms=excluded.last_elapsed_ms,
                         last_error=excluded.last_error,
                         last_polled_at=excluded.last_polled_at
-                """, (skey, sname, ch, sp, lang, url[:400], tw, len(items), hi_cnt,
+                """, (skey, sname, ch, sp, lang, url[:400], tw, tw, len(items), hi_cnt,
                       "OK" if ok else "ERR", len(items), ms, err, now_iso))
 
         # Opsiyonel PC YouTube altyazı özeti (ağ çağrısı sırasında SQLite kilidi tutmamak için bağlantıyı kapatıp aç)
@@ -1179,6 +1375,39 @@ def get_miner_dashboard_summary() -> dict:
         FROM mined_knowledge_corpus WHERE channel='GITHUB_REPO' ORDER BY id DESC LIMIT 10
     """).fetchall()]
     custom_qs = [dict(r) for r in c.execute("SELECT id, query_text, sport FROM miner_custom_queries WHERE is_active=1 ORDER BY id DESC").fetchall()]
+    scorecard = []
+    sig_cal_rows = []
+    closed_loop = {"evaluated_matches": 0, "helped": 0, "hurt": 0, "pending_with_f13": 0, "avg_brier_delta": 0.0}
+    try:
+        scorecard = [dict(r) for r in c.execute("""
+            SELECT source_key, source_name, channel, COALESCE(base_trust_weight, trust_weight) AS base_trust_weight,
+                   trust_weight, COALESCE(eval_count, 0) AS eval_count, COALESCE(eval_hits, 0) AS eval_hits,
+                   COALESCE(eval_brier_delta, 0.0) AS eval_brier_delta, high_signal_cnt, total_mined, last_status
+            FROM miner_source_registry
+            ORDER BY COALESCE(eval_count, 0) DESC, trust_weight DESC, high_signal_cnt DESC
+            LIMIT 14
+        """).fetchall()]
+        sig_cal_rows = [dict(r) for r in c.execute("""
+            SELECT signal_key, sample_n, helped_n, hurt_n, avg_delta, learned_mult
+            FROM miner_signal_calibration
+            ORDER BY sample_n DESC, signal_key ASC
+        """).fetchall()]
+        r_ev = c.execute("SELECT COUNT(*) FROM simulation_logs WHERE COALESCE(f13_evaluated, 0) = 1").fetchone()
+        r_pd = c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='PENDING' AND (ABS(COALESCE(f13_dlh,0)) > 0.004 OR ABS(COALESCE(f13_dla,0)) > 0.004)").fetchone()
+        r_au = c.execute("SELECT SUM(CASE WHEN f13_verdict='HELPED' THEN 1 ELSE 0 END), SUM(CASE WHEN f13_verdict='HURT' THEN 1 ELSE 0 END) FROM sim_autopsy_log WHERE f13_verdict IN ('HELPED','HURT')").fetchone()
+        tot_hlp = sum(int(x.get("helped_n") or 0) for x in sig_cal_rows) or int((r_au[0] if r_au else 0) or 0)
+        tot_hrt = sum(int(x.get("hurt_n") or 0) for x in sig_cal_rows) or int((r_au[1] if r_au else 0) or 0)
+        r_bd = c.execute("SELECT SUM(COALESCE(eval_brier_delta, 0.0)), SUM(COALESCE(eval_count, 0)) FROM miner_source_registry").fetchone()
+        avg_bd = round(float(r_bd[0] or 0.0) / max(1, int(r_bd[1] or 0)), 5) if r_bd and (r_bd[1] or 0) > 0 else 0.0
+        closed_loop = {
+            "evaluated_matches": int((r_ev[0] if r_ev else 0) or 0),
+            "helped": tot_hlp,
+            "hurt": tot_hrt,
+            "pending_with_f13": int((r_pd[0] if r_pd else 0) or 0),
+            "avg_brier_delta": avg_bd,
+        }
+    except Exception:
+        pass
     last_meta = {}
     try:
         rm = c.execute("SELECT meta_value FROM system_meta WHERE meta_key='last_data_miner_summary'").fetchone()
@@ -1203,6 +1432,9 @@ def get_miner_dashboard_summary() -> dict:
         "latest_papers": papers,
         "latest_repos": repos,
         "custom_queries": custom_qs,
+        "source_scorecard": scorecard,
+        "signal_calibration": sig_cal_rows,
+        "closed_loop_stats": closed_loop,
         "last_cycle": last_meta,
     }
 
