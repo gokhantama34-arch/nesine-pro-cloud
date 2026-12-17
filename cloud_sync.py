@@ -44,6 +44,7 @@ _REPLACE_TABLES = (
     "mined_team_signals",
     "miner_source_registry",
     "miner_custom_queries",
+    "miner_signal_calibration",
     "system_rules",
     "veto_teams",
     "tg_sources",
