@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v36.0 8-Kanal Veri Madenciliği & FTS5 Bilgi Ağı + Deep DNA + Basketbol — PC=Telefon=Bulut"
+REEF_VERSION = "Reef Harness v37.0 Kapalı Öğrenme & Anlık Yeniden Simülasyon + 8-Kanal Veri Ağı — PC=Telefon=Bulut"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -878,6 +878,13 @@ def _init_db_impl():
     )""")
     _ensure_column(c, "simulation_logs", "timeline_mined", "INTEGER DEFAULT 0")
     _ensure_column(c, "simulation_logs", "weather_cat", "TEXT DEFAULT ''")
+    # v37.0 Kapalı Öğrenme: F13 Veri Ağı katkısı, kaynakları ve doğrulama durumu
+    _ensure_column(c, "simulation_logs", "f13_dlh", "REAL DEFAULT 0.0")
+    _ensure_column(c, "simulation_logs", "f13_dla", "REAL DEFAULT 0.0")
+    _ensure_column(c, "simulation_logs", "f13_note", "TEXT DEFAULT ''")
+    _ensure_column(c, "simulation_logs", "f13_source_keys", "TEXT DEFAULT ''")
+    _ensure_column(c, "simulation_logs", "f13_signal_tags", "TEXT DEFAULT ''")
+    _ensure_column(c, "simulation_logs", "f13_evaluated", "INTEGER DEFAULT 0")
 
     # v36.0 8-Kanal Otonom Futbol & Basketbol Veri Madenciliği ve Bilgi Ağı (FTS5 Destekli)
     c.execute("""CREATE TABLE IF NOT EXISTS mined_knowledge_corpus (
@@ -954,6 +961,25 @@ def _init_db_impl():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
 
+    c.execute("""CREATE TABLE IF NOT EXISTS miner_signal_calibration (
+        signal_key TEXT PRIMARY KEY,
+        sample_n INTEGER DEFAULT 0,
+        helped_n INTEGER DEFAULT 0,
+        hurt_n INTEGER DEFAULT 0,
+        avg_delta REAL DEFAULT 0.0,
+        learned_mult REAL DEFAULT 1.0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    _ensure_column(c, "mined_team_signals", "top_source_keys", "TEXT DEFAULT ''")
+    _ensure_column(c, "miner_source_registry", "eval_count", "INTEGER DEFAULT 0")
+    _ensure_column(c, "miner_source_registry", "eval_hits", "INTEGER DEFAULT 0")
+    _ensure_column(c, "miner_source_registry", "eval_brier_delta", "REAL DEFAULT 0.0")
+    _ensure_column(c, "miner_source_registry", "base_trust_weight", "REAL DEFAULT 1.0")
+    try:
+        c.execute("UPDATE miner_source_registry SET base_trust_weight = trust_weight WHERE COALESCE(eval_count, 0) = 0 AND trust_weight IS NOT NULL")
+    except Exception:
+        pass
+
     try:
         c.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS mined_knowledge_fts USING fts5(
             corpus_id UNINDEXED, title, summary, body_excerpt, tags, entities
@@ -983,6 +1009,7 @@ def _init_db_impl():
         corrective_action TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
+    _ensure_column(c, "sim_autopsy_log", "f13_verdict", "TEXT DEFAULT ''")
     c.execute("""CREATE TABLE IF NOT EXISTS sim_error_patterns (
         pattern_key TEXT PRIMARY KEY,
         error_type TEXT,
