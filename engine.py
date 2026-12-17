@@ -1372,6 +1372,14 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
         except Exception:
             pass
 
+        # v36.0 8-Kanallı Otonom Veri Madenciliği & FTS5 Bilgi Ağı (40 dk'da bir)
+        try:
+            from data_miner import run_autonomous_data_mining_cycle
+            elite_up = [m for m in all_matches if m.get("is_elite") and m.get("home") and m.get("away")][:8]
+            run_autonomous_data_mining_cycle(upcoming_matches=elite_up, force=False, min_interval_sec=2400)
+        except Exception as e_dm:
+            print(f"[DATA_MINER_ERR] {e_dm}")
+
         try:
             from learning_engine import refresh_learning_snapshot
             refresh_learning_snapshot()
