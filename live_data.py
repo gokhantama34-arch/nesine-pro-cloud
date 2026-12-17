@@ -275,6 +275,52 @@ def _parse_sr_lastx(matches_list, team_uid):
     recent_10 = valid[-10:]
     recent_5 = valid[-5:]
 
+    # v35.0 ÖZGÜN Son-10 İç Saha ve Son-10 Dış Saha + İlk Gol / Geri Dönüş Ruhu (30 maçlık havuzdan!)
+    all_home = [m for m in valid if ((m.get("teams") or {}).get("home") or {}).get("uid") == team_uid][-10:]
+    all_away = [m for m in valid if ((m.get("teams") or {}).get("away") or {}).get("uid") == team_uid][-10:]
+
+    def _side_split_stats(sub_ms, is_h_flag):
+        if not sub_ms:
+            return None, None, None, 0
+        gf_s = ga_s = pts_s = 0
+        for sm in sub_ms:
+            sh = int(sm["result"]["home"]); sa = int(sm["result"]["away"])
+            my = sh if is_h_flag else sa
+            op = sa if is_h_flag else sh
+            gf_s += my; ga_s += op
+            pts_s += (3 if my > op else (1 if my == op else 0))
+        cnt = len(sub_ms)
+        return round(gf_s / cnt, 2), round(ga_s / cnt, 2), round(pts_s / cnt, 2), cnt
+
+    fg_hits = fg_n = lg_hits = lg_n = cb_hits = cb_n = hold_hits = hold_n = 0
+    for vm in valid[-15:]:
+        is_h_v = ((vm.get("teams") or {}).get("home") or {}).get("uid") == team_uid
+        my_side_str = "home" if is_h_v else "away"
+        fg = vm.get("firstgoal")
+        if fg in ("home", "away"):
+            fg_n += 1
+            if fg == my_side_str:
+                fg_hits += 1
+        lgv = vm.get("lastgoal")
+        if lgv in ("home", "away"):
+            lg_n += 1
+            if lgv == my_side_str:
+                lg_hits += 1
+        p1v = (vm.get("periods") or {}).get("p1") or {}
+        if p1v.get("home") is not None and p1v.get("away") is not None:
+            ht_my = int(p1v["home"]) if is_h_v else int(p1v["away"])
+            ht_op = int(p1v["away"]) if is_h_v else int(p1v["home"])
+            ft_my = int(vm["result"]["home"]) if is_h_v else int(vm["result"]["away"])
+            ft_op = int(vm["result"]["away"]) if is_h_v else int(vm["result"]["home"])
+            if ht_my > ht_op:
+                hold_n += 1
+                if ft_my > ft_op:
+                    hold_hits += 1
+            elif ht_my < ht_op:
+                cb_n += 1
+                if ft_my >= ft_op:
+                    cb_hits += 1
+
     form_seq = []
     pts_5 = 0
     last_5_desc = []
@@ -371,6 +417,9 @@ def _parse_sr_lastx(matches_list, team_uid):
             break
 
     n10 = len(recent_10)
+    pts_10 = sum(3 if r_ch == "G" else (1 if r_ch == "B" else 0) for r_ch, _, _, _ in results_10)
+    sp_hgf, sp_hga, sp_hppg, sp_hn = _side_split_stats(all_home, True)
+    sp_agf, sp_aga, sp_appg, sp_an = _side_split_stats(all_away, False)
     # Dinlenme gün sayısı (Rest Days) & Son 14 gün fikstür yoğunluğu (Fatigue / Fixture Congestion)
     today_dt = datetime.date.today()
     rest_days = None
@@ -393,10 +442,19 @@ def _parse_sr_lastx(matches_list, team_uid):
         "sample_size": n10,
         "goals_for_avg": round(gf_total / n10, 2),
         "goals_against_avg": round(ga_total / n10, 2),
-        "home_gf_avg": round(h_gf_sum / h_cnt, 2) if h_cnt >= 2 else None,
-        "home_ga_avg": round(h_ga_sum / h_cnt, 2) if h_cnt >= 2 else None,
-        "away_gf_avg": round(a_gf_sum / a_cnt, 2) if a_cnt >= 2 else None,
-        "away_ga_avg": round(a_ga_sum / a_cnt, 2) if a_cnt >= 2 else None,
+        "ppg_10": round(pts_10 / n10, 2),
+        "home_gf_avg": sp_hgf if sp_hn >= 2 else (round(h_gf_sum / h_cnt, 2) if h_cnt >= 2 else None),
+        "home_ga_avg": sp_hga if sp_hn >= 2 else (round(h_ga_sum / h_cnt, 2) if h_cnt >= 2 else None),
+        "home_ppg_10": sp_hppg,
+        "home_n_10": sp_hn,
+        "away_gf_avg": sp_agf if sp_an >= 2 else (round(a_gf_sum / a_cnt, 2) if a_cnt >= 2 else None),
+        "away_ga_avg": sp_aga if sp_an >= 2 else (round(a_ga_sum / a_cnt, 2) if a_cnt >= 2 else None),
+        "away_ppg_10": sp_appg,
+        "away_n_10": sp_an,
+        "first_goal_rate": round(fg_hits / fg_n * 100.0, 1) if fg_n >= 4 else None,
+        "last_goal_rate": round(lg_hits / lg_n * 100.0, 1) if lg_n >= 4 else None,
+        "comeback_rate": round(cb_hits / cb_n * 100.0, 1) if cb_n >= 3 else None,
+        "ht_lead_hold_rate": round(hold_hits / hold_n * 100.0, 1) if hold_n >= 3 else None,
         "rest_days": rest_days,
         "matches_last_14d": matches_14d,
         "over25_pct": int(round(over25_cnt / n10 * 100)),
@@ -557,24 +615,47 @@ def fetch_sportradar_match_bundle(brid, force_refresh=False):
         "funfacts": f"{base}/match_funfacts/{brid_str}",
     }
     if home_uid:
-        urls["home_lastx"] = f"{base}/stats_team_lastx/{home_uid}/10"
+        urls["home_lastx"] = f"{base}/stats_team_lastxextended/{home_uid}/30"
     if away_uid:
-        urls["away_lastx"] = f"{base}/stats_team_lastx/{away_uid}/10"
+        urls["away_lastx"] = f"{base}/stats_team_lastxextended/{away_uid}/30"
     if home_uid and away_uid:
         urls["h2h"] = f"{base}/stats_team_versusrecent/{home_uid}/{away_uid}"
     if season_id:
         urls["table"] = f"{base}/stats_season_tables/{season_id}"
+        if home_uid:
+            urls["home_sc"] = f"{base}/stats_season_teamscoringconceding/{season_id}/{home_uid}/20"
+        if away_uid:
+            urls["away_sc"] = f"{base}/stats_season_teamscoringconceding/{season_id}/{away_uid}/20"
 
     results = {}
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        futs = {k: ex.submit(http_get_json, u, 8) for k, u in urls.items()}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {k: ex.submit(http_get_json, u, 7) for k, u in urls.items()}
         for k, f in futs.items():
             try:
-                r = f.result(timeout=9)
+                r = f.result(timeout=8)
                 if r and r.get("doc"):
-                    results[k] = (r["doc"][0] or {}).get("data") or {}
+                    dt_node = (r["doc"][0] or {}).get("data") or {}
+                    if dt_node.get("_doc") != "exception":
+                        results[k] = dt_node
             except Exception:
                 results[k] = {}
+
+    # v35.0 Sezonluk Takım Taktik İstatistikleri (6 saat sezon bazlı önbellek) + Fiziksel Kadro Profili (12 saat)
+    season_ut_map = {}
+    if season_id:
+        ck_ut = f"sr_utstats_v1_{season_id}"
+        cached_ut = _cache_get(ck_ut, max_age=21600)
+        if cached_ut is not None:
+            season_ut_map = cached_ut
+        else:
+            try:
+                ut_raw = http_get_json(f"{base}/stats_season_uniqueteamstats/{season_id}", timeout=6)
+                ut_d = ((ut_raw or {}).get("doc") or [{}])[0].get("data") or {}
+                if ut_d.get("_doc") != "exception":
+                    season_ut_map = ((ut_d.get("stats") or {}).get("uniqueteams")) or {}
+                    _cache_set(ck_ut, season_ut_map)
+            except Exception:
+                season_ut_map = {}
 
     # Head-to-Head (H2H) canlı istatistik çıkarımı
     h2h_summary = {"n": 0, "home_wins": 0, "draws": 0, "away_wins": 0, "avg_goals": None, "btts_rate": None}
@@ -653,8 +734,80 @@ def fetch_sportradar_match_bundle(brid, force_refresh=False):
 
     motivation = compute_match_motivation(standings)
 
+    def _extract_deep_side(t_uid, sc_node):
+        if not t_uid:
+            return {}
+        buckets = ("0-15", "16-30", "31-45", "46-60", "61-75", "76-90")
+        gs_min = [0, 0, 0, 0, 0, 0]
+        gc_min = [0, 0, 0, 0, 0, 0]
+        cs_pct = fts_pct = mpg_c = mpg_s = 0.0
+        st_sc = (sc_node or {}).get("stats") or {}
+        if isinstance(st_sc, dict):
+            sc_b = st_sc.get("scoring") or {}
+            cn_b = st_sc.get("conceding") or {}
+            gbm_s = sc_b.get("goalsbyminutes") or {}
+            gbm_c = cn_b.get("goalsbyminutes") or {}
+            def _tot_avg(node):
+                if isinstance(node, dict):
+                    return float(node.get("total") or 0.0)
+                return float(node or 0.0)
+            m_tot = max(1.0, _tot_avg(st_sc.get("totalmatches")))
+            for bi, bk in enumerate(buckets):
+                sv = gbm_s.get(bk)
+                cv = gbm_c.get(bk)
+                sf = float((sv.get("total") if isinstance(sv, dict) else sv) or 0.0)
+                cf = float((cv.get("total") if isinstance(cv, dict) else cv) or 0.0)
+                # Sportradar goalsbyminutes.total maç başı ortalamadır (örn. 0.1667); toplam maça çarpıp tam gol sayısına çevir!
+                gs_min[bi] = int(round(sf * m_tot)) if sf < 1.5 else int(round(sf))
+                gc_min[bi] = int(round(cf * m_tot)) if cf < 1.5 else int(round(cf))
+            cs_pct = round(_tot_avg(cn_b.get("cleansheetsaverage")) * 100.0, 1)
+            fts_pct = round(_tot_avg(sc_b.get("failedtoscoreaverage")) * 100.0, 1)
+            mpg_c = round(_tot_avg(cn_b.get("minutespergoalconceded")), 1)
+            g_tot = _tot_avg(sc_b.get("goalsscored"))
+            mpg_s = round((m_tot * 90.0) / g_tot, 1) if g_tot >= 1 else 0.0
+
+        ut_row = season_ut_map.get(str(t_uid)) or {}
+        def _uavg(k):
+            v = ut_row.get(k)
+            if isinstance(v, dict):
+                return round(float(v.get("average") or 0.0), 2)
+            return round(float(v or 0.0), 2)
+        def _utot(k):
+            v = ut_row.get(k)
+            if isinstance(v, dict):
+                return int(v.get("total") or 0)
+            return int(v or 0)
+
+        return {
+            "sr_uid": int(t_uid),
+            "goals_scored_min": gs_min,
+            "goals_conceded_min": gc_min,
+            "shots_on_goal_pg": _uavg("shots_on_goal"),
+            "shots_off_goal_pg": _uavg("shots_off_goal"),
+            "shots_blocked_pg": _uavg("shots_blocked"),
+            "woodwork_pg": _uavg("shots_hit_woodwork"),
+            "possession_pct": _uavg("ball_possession") or 50.0,
+            "corners_pg": _uavg("corner_kicks"),
+            "freekicks_pg": _uavg("freekicks"),
+            "yellows_pg": _uavg("yellow_cards"),
+            "reds_pg": _uavg("red_cards"),
+            "pen_scored": _utot("penalty_success_count"),
+            "pen_missed": _utot("penalty_fail_count"),
+            "clean_sheet_pct": cs_pct,
+            "failed_to_score_pct": fts_pct,
+            "min_per_goal_scored": mpg_s,
+            "min_per_goal_conceded": mpg_c,
+        }
+
+    h_lx_parsed = _parse_sr_lastx((results.get("home_lastx") or {}).get("matches"), home_uid)
+    a_lx_parsed = _parse_sr_lastx((results.get("away_lastx") or {}).get("matches"), away_uid)
+    h_deep = _extract_deep_side(home_uid, results.get("home_sc"))
+    a_deep = _extract_deep_side(away_uid, results.get("away_sc"))
+
     bundle = {
         "brid": brid_str,
+        "home_name": (teams_node.get("home") or {}).get("name") or "",
+        "away_name": (teams_node.get("away") or {}).get("name") or "",
         "home_sr_uid": home_uid,
         "away_sr_uid": away_uid,
         "season_id": season_id,
@@ -669,8 +822,10 @@ def fetch_sportradar_match_bundle(brid, force_refresh=False):
             "home": (manager_node.get("home") or {}).get("name") or "",
             "away": (manager_node.get("away") or {}).get("name") or ""
         },
-        "home_lastx": _parse_sr_lastx((results.get("home_lastx") or {}).get("matches"), home_uid),
-        "away_lastx": _parse_sr_lastx((results.get("away_lastx") or {}).get("matches"), away_uid),
+        "home_lastx": h_lx_parsed,
+        "away_lastx": a_lx_parsed,
+        "home_deep_stats": h_deep,
+        "away_deep_stats": a_deep,
         "home_squad": _parse_sr_squad_side(results.get("squads"), "home"),
         "away_squad": _parse_sr_squad_side(results.get("squads"), "away"),
         "standings": standings,
@@ -680,6 +835,58 @@ def fetch_sportradar_match_bundle(brid, force_refresh=False):
     }
     _cache_set(cache_key, bundle)
     return bundle
+
+
+def fetch_match_timeline_events(brid: str) -> dict:
+    """
+    v35.0 Biten maçın Sportradar `match_timeline/{brid}` olaylarından dakika bazlı
+    6 blokluk (0-15, 16-30, 31-45+, 46-60, 61-75, 76-90+) GOL ve KART/SERTLİK ısı
+    dağılımını çıkarır!
+    """
+    if not brid:
+        return {}
+    base = "https://stats.fn.sportradar.com/nesine/tr/Europe:Istanbul/gismo"
+    raw = http_get_json(f"{base}/match_timeline/{str(brid).strip()}", timeout=6)
+    if not raw or not raw.get("doc"):
+        return {}
+    d = (raw["doc"][0] or {}).get("data") or {}
+    if d.get("_doc") == "exception":
+        return {}
+    evs = d.get("events") or []
+    if not evs:
+        return {}
+    hg_m = [0, 0, 0, 0, 0, 0]
+    ag_m = [0, 0, 0, 0, 0, 0]
+    hc_m = [0, 0, 0, 0, 0, 0]
+    ac_m = [0, 0, 0, 0, 0, 0]
+    for e in evs:
+        if e.get("disabled"):
+            continue
+        et = str(e.get("type") or "").lower()
+        tm = str(e.get("team") or "").lower()
+        if tm not in ("home", "away"):
+            continue
+        try:
+            mn = int(e.get("time") or -1)
+        except Exception:
+            continue
+        if mn < 0:
+            continue
+        bi = min(5, max(0, (mn - 1) // 15))
+        if et == "goal":
+            if tm == "home": hg_m[bi] += 1
+            else: ag_m[bi] += 1
+        elif et in ("card", "yellowcard", "redcard", "yellowredcard"):
+            w = 2 if ("red" in str(e.get("card") or et).lower()) else 1
+            if tm == "home": hc_m[bi] += w
+            else: ac_m[bi] += w
+    return {
+        "home_goals_min": hg_m,
+        "away_goals_min": ag_m,
+        "home_cards_min": hc_m,
+        "away_cards_min": ac_m,
+        "total_events": len(evs),
+    }
 
 
 def fetch_match_weather(googlecoords: str, match_date_iso: str = "", match_hour: str = "") -> dict:
@@ -714,7 +921,7 @@ def fetch_match_weather(googlecoords: str, match_date_iso: str = "", match_hour:
     url = (
         f"https://api.open-meteo.com/v1/forecast?"
         f"latitude={lat:.4f}&longitude={lon:.4f}"
-        f"&hourly=temperature_2m,precipitation,wind_speed_10m&timezone=Europe%2FIstanbul&forecast_days=3"
+        f"&hourly=temperature_2m,precipitation,wind_speed_10m,weather_code&timezone=Europe%2FIstanbul&forecast_days=3"
     )
     data = http_get_json(url, timeout=5)
     if not isinstance(data, dict):
@@ -724,6 +931,7 @@ def fetch_match_weather(googlecoords: str, match_date_iso: str = "", match_hour:
     temps = hourly.get("temperature_2m") or []
     rains = hourly.get("precipitation") or []
     winds = hourly.get("wind_speed_10m") or []
+    wcodes = hourly.get("weather_code") or []
     if not times or not temps:
         return {}
 
@@ -740,27 +948,43 @@ def fetch_match_weather(googlecoords: str, match_date_iso: str = "", match_hour:
         t_c = round(float(temps[idx]), 1)
         r_mm = round(float(rains[idx]) if idx < len(rains) and rains[idx] is not None else 0.0, 1)
         w_kmh = round(float(winds[idx]) if idx < len(winds) and winds[idx] is not None else 0.0, 1)
+        wcode = int(wcodes[idx]) if idx < len(wcodes) and wcodes[idx] is not None else 1
     except Exception:
         return {}
 
-    if r_mm >= 3.0 or w_kmh >= 34.0 or t_c <= -3.0:
+    # v35.0 Hava kategorisi (team_weather_perf öğrenme anahtarı!)
+    if wcode in (71, 73, 75, 77, 85, 86, 95, 96, 99) or r_mm >= 4.0 or w_kmh >= 38.0 or t_c <= -2.0:
+        weather_cat = "STORM_SNOW"
+    elif wcode in (45, 48):
+        weather_cat = "FOG"
+    elif r_mm >= 0.4 or wcode in (51, 53, 55, 61, 63, 65, 80, 81, 82):
+        weather_cat = "RAIN"
+    elif wcode in (0, 1):
+        weather_cat = "CLEAR"
+    else:
+        weather_cat = "CLOUDY"
+
+    if r_mm >= 3.0 or w_kmh >= 34.0 or t_c <= -3.0 or weather_cat == "STORM_SNOW":
         severity = "SEVERE"
         icon = "⛈️" if r_mm >= 3.0 else ("💨" if w_kmh >= 34.0 else "❄️")
-    elif r_mm >= 1.0 or w_kmh >= 24.0 or t_c <= 0.5:
+    elif r_mm >= 1.0 or w_kmh >= 24.0 or t_c <= 0.5 or weather_cat == "FOG":
         severity = "MODERATE"
-        icon = "🌧️" if r_mm >= 1.0 else ("🌬️" if w_kmh >= 24.0 else "🥶")
+        icon = "🌫️" if weather_cat == "FOG" else ("🌧️" if r_mm >= 1.0 else ("🌬️" if w_kmh >= 24.0 else "🥶"))
     else:
         severity = "NORMAL"
-        icon = "🌤️"
+        icon = "☀️" if weather_cat == "CLEAR" else "🌤️"
 
-    rain_txt = f" • {r_mm:.1f}mm Yağmur" if r_mm >= 0.3 else ""
-    wind_txt = f" • {w_kmh:.0f} km/h Rüzgar" if w_kmh >= 12.0 else ""
+    cat_tr = {"CLEAR": "Güneşli/Açık", "CLOUDY": "Parçalı Bulutlu", "RAIN": "Yağmurlu", "FOG": "Sisli", "STORM_SNOW": "Fırtına/Kar"}.get(weather_cat, "Normal")
+    rain_txt = f" • {r_mm:.1f}mm" if r_mm >= 0.3 else ""
+    wind_txt = f" • {w_kmh:.0f} km/h" if w_kmh >= 12.0 else ""
     out = {
         "temp_c": t_c,
         "rain_mm": r_mm,
         "wind_kmh": w_kmh,
+        "weather_code": wcode,
+        "weather_cat": weather_cat,
         "severity": severity,
-        "label": f"{icon} {t_c:.1f}°C{rain_txt}{wind_txt}",
+        "label": f"{icon} {cat_tr} {t_c:.1f}°C{rain_txt}{wind_txt}",
     }
     _cache_set(cache_key, out)
     return out
@@ -1140,6 +1364,9 @@ def fetch_espn_team_bundle(team_name, force_refresh=False):
                 break
 
     n10 = len(recent_10)
+    pts_10 = sum(3 if r_ch == "G" else (1 if r_ch == "B" else 0) for r_ch, _, _, _ in results_10)
+    sp_hgf, sp_hga, sp_hppg, sp_hn = _side_split_stats(all_home, True)
+    sp_agf, sp_aga, sp_appg, sp_an = _side_split_stats(all_away, False)
     bundle = {
         "espn_id": tid,
         "display_name": disp_name,
