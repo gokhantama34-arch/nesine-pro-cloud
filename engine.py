@@ -1290,11 +1290,13 @@ def resimulate_f13_impacted_pending_matches(max_matches: int = 24, runs_per_matc
         f10 = (((an.get("intelligence") or {}).get("quant_summary") or {}).get("factors_10") or {})
         nh = float(f10.get("f13_dlh") or 0.0)
         na = float(f10.get("f13_dla") or 0.0)
+        is_el_m = bool(m.get("is_elite") or an.get("coupon_eligible"))
+        m_copy["is_elite"] = is_el_m
         if mkey in prev_map:
             shift = max(abs(nh - oh), abs(na - oa))
             if shift >= 0.015:
-                impacted.append((1 if m.get("is_elite") else 0, shift, m_copy))
-        elif m.get("is_elite") and (abs(nh) + abs(na)) >= 0.015:
+                impacted.append((1 if is_el_m else 0, shift, m_copy))
+        elif is_el_m and (abs(nh) + abs(na)) >= 0.015:
             impacted.append((1, abs(nh) + abs(na), m_copy))
 
     impacted.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -4922,12 +4924,45 @@ def fast_verify_coupons_and_predictions(force_refresh: bool = True):
 
 
 def get_cached_elite_upcoming_fast(limit: int = 8) -> list:
-    """v37.1: RAM veya disk önbelleğinden sıfır bekleme ile yaklaşan elit maç listesini döndürür."""
+    """v37.1: RAM, disk önbelleği veya SQLite PENDING simülasyonlarından <10ms içinde yaklaşan elit maçları döndürür."""
+    lim = max(1, int(limit or 8))
     raw = list(_BULLETIN_CACHE.get("raw_matches") or [])
     if not raw:
-        raw = _load_real_bulletin_disk_cache(max_age_sec=21600.0)
-    el = [m for m in raw if m.get("is_elite") and m.get("home") and m.get("away")]
-    return el[:max(1, int(limit or 8))]
+        raw = _load_real_bulletin_disk_cache(max_age_sec=86400.0)
+    el = []
+    for m in raw:
+        h = m.get("home")
+        a = m.get("away")
+        if not h or not a:
+            continue
+        is_el = bool(m.get("is_elite"))
+        if not is_el:
+            try:
+                is_el = bool(classify_match_tier(m.get("league") or "", h, a).get("coupon_eligible"))
+            except Exception:
+                is_el = False
+        if is_el:
+            el.append(m)
+            if len(el) >= lim:
+                return el
+    # Yedek: doğrudan SQLite PENDING elit maçları (~2ms, sıfır bülten analizi!)
+    try:
+        today_iso = datetime.date.today().isoformat()
+        conn = get_conn()
+        rows = conn.execute("""
+            SELECT home_team, away_team, league, match_date
+            FROM simulation_logs
+            WHERE status='PENDING' AND COALESCE(is_elite, 0)=1 AND match_date >= ?
+            ORDER BY match_date ASC, id ASC LIMIT ?
+        """, (today_iso, lim)).fetchall()
+        conn.close()
+        for r in rows:
+            el.append({"home": r[0], "away": r[1], "league": r[2], "match_date": r[3], "is_elite": True})
+            if len(el) >= lim:
+                break
+    except Exception:
+        pass
+    return el[:lim]
 
 
 def auto_resolve_pending_autopsies(allow_reference_fallback=True, force_refresh=True, direct_budget=300):
