@@ -1914,11 +1914,12 @@ def auto_evaluate_saved_coupons(evaluate_score_fn, window_data=None) -> int:
     c.execute("SELECT home_team, away_team, match_date, status, actual_score FROM predictions WHERE status != 'PENDING'")
     resolved_preds = [dict(r) for r in c.fetchall()]
 
-    # Birebir aynı içeriğe sahip mükerrer kuponları temizle (en güncel kaydı koru)
+    # Birebir aynı içeriğe sahip mükerrer kuponları temizle (en güncel kaydı koru) ve kilidi hemen kapat!
     c.execute("""DELETE FROM saved_coupons
         WHERE id NOT IN (
             SELECT MAX(id) FROM saved_coupons GROUP BY coupon_no, matches_json
         )""")
+    conn.commit()
 
     # Tüm PENDING kuponları + son 40 kuponu denetle (eski PENDING kuponların asılı kalmasını önler!)
     c.execute("""SELECT * FROM saved_coupons
@@ -1926,6 +1927,38 @@ def auto_evaluate_saved_coupons(evaluate_score_fn, window_data=None) -> int:
            OR id IN (SELECT id FROM saved_coupons ORDER BY id DESC LIMIT 40)
         ORDER BY id DESC""")
     coupons = [dict(r) for r in c.fetchall()]
+    conn.close()
+
+    # v37.1 Self-Deadlock Önleme: Eksik kupon BRID'lerini DB bağlantısı KAPALIYKEN paralel çek!
+    today_iso_cp = datetime.date.today().isoformat()
+    need_cp_brids = []
+    seen_cp_brids = set()
+    for cp in coupons:
+        try:
+            ms_chk = json.loads(cp.get("matches_json") or "[]")
+        except Exception:
+            continue
+        cp_day = str(cp.get("created_at") or "")[:10]
+        for m in ms_chk:
+            if m.get("leg_status") in ("WON", "LOST", "VOID"):
+                continue
+            b_s = str(m.get("brid") or "").strip()
+            m_d = str(m.get("match_date") or cp_day or "")[:10]
+            if b_s and b_s not in by_brid and b_s not in seen_cp_brids and (not m_d or m_d <= today_iso_cp):
+                seen_cp_brids.add(b_s)
+                need_cp_brids.append(b_s)
+    direct_cp_res = {}
+    if need_cp_brids:
+        try:
+            with ThreadPoolExecutor(max_workers=6) as _cp_ex:
+                for b_id, r_d in zip(need_cp_brids[:20], _cp_ex.map(_lookup_direct_brid_result, need_cp_brids[:20])):
+                    if r_d:
+                        direct_cp_res[b_id] = r_d
+        except Exception:
+            pass
+
+    conn = get_conn()
+    c = conn.cursor()
     stale_cutoff = (datetime.date.today() - datetime.timedelta(days=3)).isoformat()
 
     updated_count = 0
@@ -1971,9 +2004,9 @@ def auto_evaluate_saved_coupons(evaluate_score_fn, window_data=None) -> int:
                     score_found = fm["ft_score"]
                     ht_found = fm.get("ht_score") or ""
                 else:
-                    # 2) Doğrudan BRID ile Sportradar canlı sorgu (bugün veya geçmiş maçsa)
-                    if brid and str(brid) not in by_brid and (not m_dt or m_dt <= datetime.date.today().isoformat()):
-                        direct = _lookup_direct_brid_result(str(brid))
+                    # 2) Doğrudan BRID ile Sportradar canlı sorgu (önce paralel çekilen sonuçlardan oku — sıfır DB kilidi!)
+                    if brid and str(brid) in direct_cp_res:
+                        direct = direct_cp_res[str(brid)]
                         if direct and direct.get("is_finished") and direct.get("ft_score"):
                             score_found = direct["ft_score"]
                             ht_found = direct.get("ht_score") or ""
@@ -3248,15 +3281,16 @@ def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, d
     today_iso = today_dt.isoformat()
     void_recovery_cutoff = (today_dt - datetime.timedelta(days=14)).isoformat()
 
-    # Önce en güncel + elit PENDING maçlar sorgulansın ki eski alt-lig kayıtları bütçeyi tıkamasın!
+    # v37.1 Önce geçmiş tarihlerin bitmiş PENDING maçları, sonra bugünün elit maçları sorgulansın!
     c.execute("""SELECT * FROM simulation_logs
         WHERE status='PENDING'
            OR (status='VOID' AND brid IS NOT NULL AND brid != '' AND match_date >= ?)
         ORDER BY CASE WHEN status='PENDING' THEN 0 ELSE 1 END,
+                 CASE WHEN match_date < ? THEN 0 ELSE 1 END,
                  COALESCE(is_elite, 0) DESC,
-                 match_date DESC,
-                 id DESC""",
-        (void_recovery_cutoff,))
+                 match_date ASC,
+                 id ASC""",
+        (void_recovery_cutoff, today_iso))
     pending_sims = [dict(r) for r in c.fetchall()]
 
     # Yerel processed_learning_matches tablosundan anlık BRID -> skor haritası
@@ -3296,19 +3330,23 @@ def auto_verify_and_calibrate_simulations(evaluate_score_fn, window_data=None, d
             else:
                 skipped_budget_ids.add(row["id"])
 
-    # 2. Aşama: Paralel 20 thread ile FULL_BULLETIN dahil tüm geçmiş/bugünkü eksik BRID skorlarını çek!
+    # 2. Aşama: Self-Deadlock Önleme — paralel HTTP sorguları öncesi SQLite bağlantısını kapat, sonra geri aç!
+    conn.commit()
+    conn.close()
     direct_results = {}
     if need_direct_brids:
         try:
-            with ThreadPoolExecutor(max_workers=20) as pool:
+            with ThreadPoolExecutor(max_workers=12) as pool:
                 for b_id, res_d in zip(need_direct_brids, pool.map(_lookup_direct_brid_result, need_direct_brids)):
                     if res_d:
                         direct_results[b_id] = res_d
         except Exception:
-            for b_id in need_direct_brids[:30]:
+            for b_id in need_direct_brids[:20]:
                 res_d = _lookup_direct_brid_result(b_id)
                 if res_d:
                     direct_results[b_id] = res_d
+    conn = get_conn()
+    c = conn.cursor()
 
     newly_verified_for_plm = []
     for row in pending_sims:
@@ -4520,6 +4558,151 @@ def get_simulation_calibration_report(force_refresh: bool = False):
 # =========================================================================
 # 7. ANA OTONOM ÖĞRENME, SKOR ÇÖZME & OTOPSİ ORKESTRATÖRÜ
 # =========================================================================
+def verify_pending_coupons_and_predictions_fast(perform_autopsy_fn, evaluate_score_fn, force_refresh: bool = True) -> dict:
+    """
+    v37.1 Anlık Kupon & Tahmin Doğrulayıcı (1.5–4 sn, sıfır ağır kilit beklemesi!):
+    - `_CYCLE_RUN_LOCK` beklemez ve 657 maç bülten analizi yapmaz.
+    - Yalnızca son 2 gün + bugün Sportradar penceresi ve bekleyen kupon/tahmin BRID'lerini paralel sorgular.
+    - Bitenleri anında WON/LOST/VOID yapar; henüz başlamamış maçların en erken saatini açıkça bildirir.
+    """
+    t0 = time.time()
+    today = datetime.date.today()
+    today_iso = today.isoformat()
+
+    conn = get_conn()
+    pending_preds = [dict(r) for r in conn.execute("SELECT * FROM predictions WHERE status='PENDING' ORDER BY id ASC").fetchall()]
+    pending_coupons_before = [dict(r) for r in conn.execute("SELECT id, title, matches_json, created_at FROM saved_coupons WHERE status='PENDING' ORDER BY id DESC").fetchall()]
+    conn.close()
+
+    window = fetch_global_matches_window(days_back=2, days_ahead=1, force_refresh=bool(force_refresh))
+    finished_list = window.get("finished") or []
+    postponed_list = window.get("postponed") or []
+    upcoming_list = window.get("upcoming") or []
+    by_brid = window.get("by_brid") or {}
+
+    # Bekleyen tahminlerin eksik BRID'lerini DB kapalıyken paralel çek
+    need_p_brids = []
+    seen_pb = set()
+    for row in pending_preds:
+        b_s = str(row.get("brid") or "").strip()
+        m_d = str(row.get("match_date") or "")[:10]
+        if b_s and b_s not in by_brid and b_s not in seen_pb and (not m_d or m_d <= today_iso):
+            seen_pb.add(b_s)
+            need_p_brids.append(b_s)
+    direct_p = {}
+    if need_p_brids:
+        try:
+            with ThreadPoolExecutor(max_workers=6) as ex_p:
+                for b_id, r_d in zip(need_p_brids[:16], ex_p.map(_lookup_direct_brid_result, need_p_brids[:16])):
+                    if r_d:
+                        direct_p[b_id] = r_d
+        except Exception:
+            pass
+
+    resolved_preds = 0
+    voided_preds = 0
+    for row in pending_preds:
+        h_name = row["home_team"]
+        a_name = row["away_team"]
+        brid = str(row.get("brid") or "").strip()
+        m_date = str(row.get("match_date") or "")[:10]
+        fm = match_fixture_in_pool(h_name, a_name, brid, m_date, finished_list, by_brid)
+        if not fm and brid in direct_p and direct_p[brid].get("is_finished"):
+            fm = {"ft_score": direct_p[brid]["ft_score"], "ht_score": direct_p[brid].get("ht_score") or "", "brid": brid}
+        if fm and fm.get("ft_score"):
+            res = perform_autopsy_fn(
+                pred_id=row["id"],
+                actual_score=fm["ft_score"],
+                custom_reason="Hızlı Canlı Kupon/Skor Doğrulama (v37.1)",
+                ht_score=fm.get("ht_score") or "",
+                skip_recalc=True,
+            )
+            if res.get("ok"):
+                resolved_preds += 1
+            continue
+        pm = match_fixture_in_pool(h_name, a_name, brid, m_date, postponed_list, by_brid)
+        if pm or (brid in direct_p and direct_p[brid].get("is_postponed")):
+            c2 = get_conn()
+            c2.execute("""UPDATE predictions
+                SET status='VOID', actual_score='ERTELENDİ', failure_reason='Resmi bültende ertelendi/iptal edildi (İade)', resolved_at=CURRENT_TIMESTAMP
+                WHERE id=?""", (row["id"],))
+            c2.commit()
+            c2.close()
+            voided_preds += 1
+
+    if resolved_preds > 0 or voided_preds > 0:
+        try:
+            recalc_stats()
+        except Exception:
+            pass
+
+    updated_coupons = auto_evaluate_saved_coupons(evaluate_score_fn, window_data=window)
+    f13_ver = {}
+    try:
+        from data_miner import verify_mined_signals_and_update_weights
+        f13_ver = verify_mined_signals_and_update_weights() or {}
+    except Exception:
+        f13_ver = {}
+
+    if resolved_preds > 0 or updated_coupons > 0 or int(f13_ver.get("evaluated_now") or 0) > 0:
+        try:
+            refresh_learning_snapshot()
+            invalidate_sim_report_cache()
+        except Exception:
+            pass
+
+    # Kalan bekleyen kuponları ve en erken maç saatini netleştir
+    conn_after = get_conn()
+    rem_coupons = [dict(r) for r in conn_after.execute("SELECT id, title, matches_json FROM saved_coupons WHERE status='PENDING' ORDER BY id DESC").fetchall()]
+    conn_after.close()
+
+    upcoming_legs = []
+    for rc in rem_coupons:
+        try:
+            for lm in json.loads(rc.get("matches_json") or "[]"):
+                if lm.get("leg_status") in ("WON", "LOST", "VOID"):
+                    continue
+                md = str(lm.get("match_date") or "")[:10]
+                tm = str(lm.get("time") or "").strip()
+                # "19.12.2026 16:00" veya "16:00" biçiminden saati al
+                hhmm = tm.split()[-1] if tm else "99:99"
+                upcoming_legs.append((md or "9999-99-99", hhmm, f"{lm.get('home')} - {lm.get('away')}", tm or md))
+        except Exception:
+            pass
+    upcoming_legs.sort(key=lambda x: (x[0], x[1]))
+
+    elapsed = round(time.time() - t0, 1)
+    if resolved_preds > 0 or updated_coupons > 0 or voided_preds > 0:
+        msg = (
+            f"✅ Canlı doğrulama tamamlandı ({elapsed} sn): "
+            f"{updated_coupons} kupon, {resolved_preds} tahmin sonuçlandırıldı"
+            + (f" ({voided_preds} iptal/iade)" if voided_preds else "")
+            + (f" | Kalan bekleyen kupon: {len(rem_coupons)}." if rem_coupons else " | Tüm kuponlar güncel!")
+        )
+    elif rem_coupons:
+        first_txt = f" — en erken maç: {upcoming_legs[0][3]} ({upcoming_legs[0][2]})" if upcoming_legs else ""
+        msg = (
+            f"⏱️ Canlı kontrol tamamlandı ({elapsed} sn): Yeni biten kupon maçı yok. "
+            f"Bekleyen {len(rem_coupons)} kupondaki {len(upcoming_legs)} maç henüz oynanmadı{first_txt}."
+        )
+    else:
+        msg = f"✅ Canlı kontrol tamamlandı ({elapsed} sn): Bekleyen kupon yok, tüm geçmiş kuponlar zaten doğrulandı."
+
+    return {
+        "ok": True,
+        "fast_verified": True,
+        "elapsed_sec": elapsed,
+        "resolved_predictions": resolved_preds,
+        "voided_predictions": voided_preds,
+        "updated_coupons": updated_coupons,
+        "remaining_pending_coupons": len(rem_coupons),
+        "remaining_pending_legs": len(upcoming_legs),
+        "next_kickoff": upcoming_legs[0][3] if upcoming_legs else "",
+        "f13_verified_now": int(f13_ver.get("evaluated_now") or 0),
+        "message": msg,
+    }
+
+
 def run_autonomous_learning_cycle(perform_autopsy_fn, evaluate_score_fn, force_refresh: bool = False, direct_budget: int = 300):
     with _CYCLE_RUN_LOCK:
         return _run_autonomous_learning_cycle_impl(
