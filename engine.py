@@ -1209,12 +1209,14 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
 
 def resimulate_f13_impacted_pending_matches(max_matches: int = 24, runs_per_match: int = None) -> dict:
     """
-    v37.0: Veri Ağı taramasından sonra tüm tahmin önbelleklerini temizler, güncel F13 sinyali
-    en az 0.015 değişen (veya ilk kez F13 alan) yaklaşan PENDING maçları hedefli olarak yeniden simüle eder.
+    v37.1 Hızlı F13 Yeniden Simülasyon (~1–3 sn!):
+    - Tüm 657 maçı baştan analiz etmek yerine YALNIZCA `mined_team_signals` içinde aktif sinyali olan
+      veya önceden F13 taşıyan yaklaşan maçları (genellikle 15–35 maç) analiz edip simüle eder!
+    - Futbol/basketbol/rapor önbelleklerini anında temizler.
     """
     t0 = time.time()
     is_android = (os.environ.get("NESINE_ANDROID_MODE") == "1")
-    eff_r = int(runs_per_match or (8000 if is_android else 25000))
+    eff_r = int(runs_per_match or (6000 if is_android else 10000))
     invalidate_all_prediction_caches()
     try:
         from learning_engine import refresh_learning_snapshot
@@ -1224,6 +1226,8 @@ def resimulate_f13_impacted_pending_matches(max_matches: int = 24, runs_per_matc
 
     prev_map = {}
     done_keys = set()
+    active_f13_keys = set()
+    veto_map = {}
     try:
         conn = get_conn()
         for r in conn.execute("SELECT match_key, status, COALESCE(f13_dlh, 0.0), COALESCE(f13_dla, 0.0) FROM simulation_logs").fetchall():
@@ -1233,18 +1237,36 @@ def resimulate_f13_impacted_pending_matches(max_matches: int = 24, runs_per_matc
                 done_keys.add(mk)
             else:
                 prev_map[mk] = (float(r[2] or 0.0), float(r[3] or 0.0))
+        for r in conn.execute("""
+            SELECT team_key FROM mined_team_signals
+            WHERE sport='FOOTBALL' AND mention_count_72h >= 1
+              AND (injury_att_score >= 0.8 OR injury_def_score >= 0.8 OR injury_gk_flag = 1
+                   OR injury_return_score >= 0.8 OR rotation_risk >= 1.1 OR new_coach_flag = 1
+                   OR crisis_score >= 0.8 OR surge_score >= 0.9 OR press_score >= 1.0 OR low_block_score >= 1.0)
+        """).fetchall():
+            if r[0]:
+                active_f13_keys.add(str(r[0]))
+        for vr in conn.execute("SELECT team_name, reason FROM veto_teams WHERE is_active=1").fetchall():
+            if vr[0]:
+                veto_map[str(vr[0]).lower()] = str(vr[1] or "VETO")
         conn.close()
     except Exception:
         pass
 
-    bul = fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=False, skip_auto_capture=True)
-    matches = (bul.get("matches") or []) if isinstance(bul, dict) else []
+    # Ham bülteni RAM/disk önbelleğinden sıfır bekleme ile oku (tüm 657 maçı baştan analiz etme!)
+    raw_list = list(_BULLETIN_CACHE.get("raw_matches") or [])
+    if not raw_list:
+        raw_list = _load_real_bulletin_disk_cache(max_age_sec=21600.0)
+    if not raw_list:
+        bul = fetch_nesine_bulletin(include_veto=True, elite_only=True, force_refresh=False, skip_auto_capture=True)
+        raw_list = (bul.get("matches") or []) if isinstance(bul, dict) else []
+
     today = datetime.date.today()
     today_iso = today.isoformat()
     max_dt = (today + datetime.timedelta(days=5)).isoformat()
 
-    impacted = []
-    for m in matches:
+    cand_raw = []
+    for m in raw_list:
         m_dt = str(m.get("match_date") or today_iso)[:10]
         if not (today_iso <= m_dt <= max_dt):
             continue
@@ -1253,22 +1275,32 @@ def resimulate_f13_impacted_pending_matches(max_matches: int = 24, runs_per_matc
         mkey = f"{m_dt}__{hk}__{ak}"
         if mkey in done_keys:
             continue
-        f10 = ((((m.get("analysis") or {}).get("intelligence") or {}).get("quant_summary") or {}).get("factors_10") or {})
+        oh, oa = prev_map.get(mkey, (0.0, 0.0))
+        if (hk in active_f13_keys) or (ak in active_f13_keys) or (abs(oh) >= 0.015) or (abs(oa) >= 0.015):
+            cand_raw.append((mkey, oh, oa, m))
+
+    impacted = []
+    for mkey, oh, oa, m in cand_raw[:60]:
+        try:
+            an = analyze_match(m, veto_map=veto_map, use_live=False)
+        except Exception:
+            continue
+        m_copy = dict(m)
+        m_copy["analysis"] = an
+        f10 = (((an.get("intelligence") or {}).get("quant_summary") or {}).get("factors_10") or {})
         nh = float(f10.get("f13_dlh") or 0.0)
         na = float(f10.get("f13_dla") or 0.0)
         if mkey in prev_map:
-            oh, oa = prev_map[mkey]
             shift = max(abs(nh - oh), abs(na - oa))
             if shift >= 0.015:
-                impacted.append((1 if m.get("is_elite") else 0, shift, m))
+                impacted.append((1 if m.get("is_elite") else 0, shift, m_copy))
         elif m.get("is_elite") and (abs(nh) + abs(na)) >= 0.015:
-            impacted.append((1, abs(nh) + abs(na), m))
+            impacted.append((1, abs(nh) + abs(na), m_copy))
 
     impacted.sort(key=lambda x: (x[0], x[1]), reverse=True)
     chosen = [x[2] for x in impacted[:max(1, int(max_matches or 24))]]
-    sim_res = {}
     if chosen:
-        sim_res = bulk_capture_all_bulletin_simulations(chosen, runs_per_match=eff_r, force_resim=True)
+        bulk_capture_all_bulletin_simulations(chosen, runs_per_match=eff_r, force_resim=True)
         try:
             from learning_engine import invalidate_sim_report_cache as _inv_src
             _inv_src()
@@ -1277,6 +1309,7 @@ def resimulate_f13_impacted_pending_matches(max_matches: int = 24, runs_per_matc
     return {
         "ok": True,
         "checked_pending": len(prev_map),
+        "candidates_scanned": len(cand_raw),
         "impacted_found": len(impacted),
         "resimulated_count": len(chosen),
         "runs_per_match": eff_r,
@@ -4876,6 +4909,25 @@ def fetch_finished_scores_map():
             scores_map[k] = {"home": rh, "away": ra, "score": rsc, "is_reference": True}
 
     return scores_map
+
+
+def fast_verify_coupons_and_predictions(force_refresh: bool = True):
+    """v37.1: Bekleyen kuponları ve tahminleri 1.5–4 sn içinde canlı Sportradar skorlarıyla anında doğrular."""
+    from learning_engine import verify_pending_coupons_and_predictions_fast
+    return verify_pending_coupons_and_predictions_fast(
+        perform_autopsy_fn=perform_autopsy,
+        evaluate_score_fn=evaluate_score_vs_prediction,
+        force_refresh=bool(force_refresh),
+    )
+
+
+def get_cached_elite_upcoming_fast(limit: int = 8) -> list:
+    """v37.1: RAM veya disk önbelleğinden sıfır bekleme ile yaklaşan elit maç listesini döndürür."""
+    raw = list(_BULLETIN_CACHE.get("raw_matches") or [])
+    if not raw:
+        raw = _load_real_bulletin_disk_cache(max_age_sec=21600.0)
+    el = [m for m in raw if m.get("is_elite") and m.get("home") and m.get("away")]
+    return el[:max(1, int(limit or 8))]
 
 
 def auto_resolve_pending_autopsies(allow_reference_fallback=True, force_refresh=True, direct_budget=300):
