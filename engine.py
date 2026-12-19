@@ -422,6 +422,15 @@ def parse_nesine_ea_market(ma_list):
         elif mtid == 155 and sov == 4.5:
             if 1 in omap: rates["4.5 Alt"] = omap[1]
             if 2 in omap: rates["4.5 Üst"] = omap[2]
+        elif mtid == 155 and sov == 5.5:
+            if 1 in omap and omap[1] > 1.01: rates["5.5 Alt"] = omap[1]
+            if 2 in omap and omap[2] > 1.01: rates["5.5 Üst"] = omap[2]
+        elif mtid == 43:
+            # v39.0: Nesine Resmi Toplam Gol Aralığı (0-1 / 2-3 / 4-5 / 6+ Gol)
+            if 1 in omap and omap[1] > 1.01: rates["TG 0-1"] = omap[1]
+            if 2 in omap and omap[2] > 1.01: rates["TG 2-3"] = omap[2]
+            if 3 in omap and omap[3] > 1.01: rates["TG 4-5"] = omap[3]
+            if 4 in omap and omap[4] > 1.01: rates["6+ Gol"] = omap[4]
         elif mtid == 38:
             if 1 in omap: rates["KG Var"] = omap[1]
             if 2 in omap: rates["KG Yok"] = omap[2]
@@ -1553,6 +1562,13 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
             watch_recent_finished_matches(max_football=24, max_basketball_days=3, force=False, min_interval_sec=1800)
         except Exception as e_mw:
             print(f"[MATCH_WATCHER_ERR] {e_mw}")
+
+        # v39.0 6+ Gol Lig & Son-10 Takım Gol DNA güncellemesi (6 saatte bir)
+        try:
+            from goals6plus_engine import rebuild_goals6plus_dna
+            rebuild_goals6plus_dna(force=False, min_interval_sec=21600)
+        except Exception as e_g6:
+            print(f"[GOALS6PLUS_DNA_ERR] {e_g6}")
 
         # v35.0 Canlı Basketbol (EuroLeague/NBA/BSL) 7/24 öğrenme kaydı
         try:
@@ -4499,23 +4515,31 @@ def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=True, save_to_
 
 def save_custom_draw_coupon(matches_list: list, title: str = "", system_type: str = "") -> dict:
     """
-    Kullanıcının Top-10 Beraberlik listesinden seçtiği 3, 4, 5 veya 10 maçlık özel kuponu
-    SQLite (`saved_coupons` + `predictions`) tablosuna canlı takibe kaydeder.
+    Kullanıcının Top-10 Beraberlik (MS X) veya Top-10 6+ Gol (5.5 Üst) listesinden seçtiği
+    3, 4, 5 veya 10 maçlık özel kuponu SQLite (`saved_coupons` + `predictions`) tablosuna canlı takibe kaydeder.
     """
     if not matches_list or not isinstance(matches_list, list):
         return {"ok": False, "error": "En az 1 maç seçmelisiniz."}
     clean_items = []
     tot_odds = 1.0
+    is_6plus_coupon = False
     for idx, raw in enumerate(matches_list[:15], 1):
         home = str(raw.get("home") or "").strip()
         away = str(raw.get("away") or "").strip()
         if not home or not away:
             continue
-        pred = str(raw.get("prediction") or "MS X").strip()
-        od = round(max(1.05, float(raw.get("odds") or raw.get("odd_x") or 3.10)), 2)
+        pred = str(raw.get("prediction") or ("6+ Gol (5.5 Üst)" if raw.get("odd_6plus") or raw.get("p_6plus_pct") else "MS X")).strip()
+        is_6p_leg = ("6+" in pred or "5.5" in pred.upper())
+        if is_6p_leg:
+            is_6plus_coupon = True
+        default_odd = 4.20 if is_6p_leg else 3.10
+        od = round(max(1.05, float(raw.get("odds") or raw.get("odd_6plus") or raw.get("odd_x") or default_odd)), 2)
         tot_odds *= od
+        p_val = float(raw.get("p_6plus_pct") if is_6p_leg else (raw.get("p_draw_v30") or raw.get("p_true") or 31.0)) if (raw.get("p_6plus_pct") is not None or not is_6p_leg) else float(raw.get("p_true") or 18.0)
+        ev_val = float(raw.get("ev_6plus_pct") if is_6p_leg else (raw.get("ev_msx_pct") or raw.get("ev_pct") or 0.0)) if (raw.get("ev_6plus_pct") is not None or not is_6p_leg) else float(raw.get("ev_pct") or 0.0)
+        default_desc = "v39 6+ Gol (5.5 Üst) Gol DNA Seçimi" if is_6p_leg else "v30 Beraberlik Kuantum Seçimi"
         clean_items.append({
-            "code": str(raw.get("code") or f"X{idx}"),
+            "code": str(raw.get("code") or (f"G6_{idx}" if is_6p_leg else f"X{idx}")),
             "brid": str(raw.get("brid") or ""),
             "match_date": str(raw.get("match_date") or datetime.date.today().isoformat())[:10],
             "home": home,
@@ -4524,11 +4548,11 @@ def save_custom_draw_coupon(matches_list: list, title: str = "", system_type: st
             "time": str(raw.get("time") or "Bugün"),
             "prediction": pred,
             "odds": od,
-            "p_true": float(raw.get("p_draw_v30") or raw.get("p_true") or 31.0),
-            "ev_pct": float(raw.get("ev_msx_pct") or raw.get("ev_pct") or 0.0),
-            "rule_code": "KURAL-X30",
-            "rule_desc": str((raw.get("reasons") or ["v30 Beraberlik Kuantum Seçimi"])[0]),
-            "confidence": int(round(min(95, max(60, float(raw.get("p_draw_v30") or 30.0) * 2.4)))),
+            "p_true": round(p_val, 1),
+            "ev_pct": round(ev_val, 1),
+            "rule_code": str(raw.get("rule_code") or ("KURAL-6G" if is_6p_leg else "KURAL-X30")),
+            "rule_desc": str((raw.get("reasons") or [default_desc])[0]),
+            "confidence": int(round(min(92, max(52, p_val * (2.6 if is_6p_leg else 2.4))))),
             "leg_status": "PENDING",
             "actual_score": "",
             "home_form": str(raw.get("home_form") or "-"),
@@ -4539,10 +4563,28 @@ def save_custom_draw_coupon(matches_list: list, title: str = "", system_type: st
 
     n = len(clean_items)
     tot_odds = round(tot_odds, 2)
-    final_title = title.strip() if title else f"⚖️ SİSTEM {n}'Lİ BERABERLİK (MS X) KUPONU"
-    # KURAL 5 (v32.0): Beraberlik kuponları ASLA düz kombine değil, Sistem Kuponu formatında kaydedilir!
+    coupon_no = 11 if is_6plus_coupon else 10
+    if title.strip():
+        final_title = title.strip()
+    elif is_6plus_coupon:
+        final_title = f"🔥 SİSTEM {n}'Lİ 6+ GOL (5.5 ÜST) KUPONU"
+    else:
+        final_title = f"⚖️ SİSTEM {n}'Lİ BERABERLİK (MS X) KUPONU"
+
+    # Beraberlik ve 6+ Gol kuponları yüksek oranlı olduğu için Sistem Kuponu formatında kaydedilir!
     if system_type.strip():
         final_sys = system_type.strip()
+    elif is_6plus_coupon:
+        if n <= 2:
+            final_sys = f"Tekli/Sistem 1,2 ({n} Maç • 6+ Gol)"
+        elif n == 3:
+            final_sys = f"Sistem 2, 3/3 ({math.comb(3, 2) + 1} Kolon • 2+ Tutta Kazanç)"
+        elif n <= 5:
+            cols_23 = math.comb(n, 2) + math.comb(n, 3)
+            final_sys = f"Sistem 2, 3/{n} ({cols_23} Kolon • 2+ Tutta Yüksek Kazanç)"
+        else:
+            cols_23 = math.comb(n, 2) + math.comb(n, 3)
+            final_sys = f"Sistem 2, 3/{n} ({cols_23} Kolon • {n} Maçlık 6+ Gol Havuzu)"
     elif n <= 2:
         final_sys = f"Tekli/Sistem 1,2 ({n} Maç • min(1,2)≥2.15 & |ΔxG|≤0.22)"
     elif n == 3:
@@ -4558,14 +4600,13 @@ def save_custom_draw_coupon(matches_list: list, title: str = "", system_type: st
     c = conn.cursor()
     c.execute("""INSERT INTO saved_coupons
         (title, coupon_no, system_type, total_odds, matches_json, status, hit_count, total_matches, resolved_count, won_odds, updated_at)
-        VALUES (?, 10, ?, ?, ?, 'PENDING', 0, ?, 0, 0.0, CURRENT_TIMESTAMP)""",
-        (final_title, final_sys, tot_odds, json.dumps(clean_items, ensure_ascii=False), n))
+        VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, 0, 0.0, CURRENT_TIMESTAMP)""",
+        (final_title, coupon_no, final_sys, tot_odds, json.dumps(clean_items, ensure_ascii=False), n))
     coupon_id = c.lastrowid
     now_lock_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
-    ts_tag = int(time.time())
     for idx, it in enumerate(clean_items, 1):
-        # v35.0 Deterministik match_id: aynı gün aynı maç+tahmin 7 kez mükerrer kaydedilmez!
-        mid = f"{it['match_date']}_{it['code']}_X"
+        tag_sfx = "6G" if is_6plus_coupon else "X"
+        mid = f"{it['match_date']}_{it['code']}_{tag_sfx}"
         c.execute("""SELECT 1 FROM predictions
             WHERE match_date=? AND LOWER(TRIM(home_team))=LOWER(TRIM(?))
               AND LOWER(TRIM(away_team))=LOWER(TRIM(?)) AND LOWER(TRIM(prediction))=LOWER(TRIM(?)) LIMIT 1""",
@@ -4576,22 +4617,24 @@ def save_custom_draw_coupon(matches_list: list, title: str = "", system_type: st
             (match_id, brid, league, home_team, away_team, match_date, prediction, odds,
              rule_id, rule_desc, market_count, coupon_type, confidence, status,
              ev_pct, is_prematch_locked, locked_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 104, ?, 95, ?, ?, 'PENDING', ?, 1, ?)""",
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 95, ?, ?, 'PENDING', ?, 1, ?)""",
             (mid, it["brid"], it["league"], it["home"], it["away"], it["match_date"],
-             it["prediction"], it["odds"], it["rule_desc"], f"KUPON-X{n}", it["confidence"],
+             it["prediction"], it["odds"], 106 if is_6plus_coupon else 104,
+             it["rule_desc"], f"KUPON-6G{n}" if is_6plus_coupon else f"KUPON-X{n}", it["confidence"],
              it["ev_pct"], now_lock_utc))
     recalc_stats(conn)
     conn.commit()
     conn.close()
 
+    hdr_icon = "🔥" if is_6plus_coupon else "⚖️"
     lines = [
-        f"⚖️ *{final_title}*",
+        f"{hdr_icon} *{final_title}*",
         f"📌 {final_sys} | Toplam Oran: *{tot_odds:.2f}*",
         "──────────────────────────────",
     ]
     for i, it in enumerate(clean_items, 1):
         lines.append(f"{i}. *{it['home']} - {it['away']}* ({it['league']}) -> `{it['prediction']} @{it['odds']:.2f}` (%{it['p_true']:.1f})")
-    lines.append("⚠️ _Sonuçlar istatistiksel simülasyondur, garanti değildir._")
+    lines.append("⚠️ _Sonuçlar istatistiksel simülasyondur, tahmin veya garanti değildir._")
 
     return {
         "ok": True,
@@ -4772,6 +4815,16 @@ def evaluate_score_vs_prediction(prediction_str, actual_score, ht_score=None):
         checks.append(ok)
         if not ok:
             reasons_failed.append(f"Maç {actual_score} bitti, 4.5 Üst (5+ gol) barajı aşılamadı")
+    if "5.5 ÜST" in p or "5.5 UST" in p or "6+ GOL" in p or "TG 6+" in p:
+        ok = tot_goals >= 6
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Maç {actual_score} ({tot_goals} gol) bitti, 6+ Gol (5.5 Üst) barajı aşılamadı")
+    if "5.5 ALT" in p:
+        ok = tot_goals <= 5
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Toplam {tot_goals} gol çıktı ({actual_score}), 5.5 Alt barajı aşıldı")
     if "KG VAR" in p:
         ok = h_goals > 0 and a_goals > 0
         checks.append(ok)
