@@ -462,11 +462,57 @@ def compute_10factor_fundamentals(
         factors.append({"id": "F13", "name": "8-Kanal Veri Ağı & Bilgi Madenciliği", "has_data": False, "dlh": 0.0, "dla": 0.0,
                         "note": "Son 96 saatte bu maç için kritik madencilik sinyali yok"})
 
+    # F14: v38.0 Otonom Maç İzleme & Kırılma DNA'sı (Önden Çöküş, Geri Dönüş, Beraberlik Kilidi & Dinamik 2. Yarı)
+    h_gf = (learned.get("home_gameflow_dna") or {}) if isinstance(learned, dict) else {}
+    a_gf = (learned.get("away_gameflow_dna") or {}) if isinstance(learned, dict) else {}
+    h_gfn = int(h_gf.get("matches_n") or 0)
+    a_gfn = int(a_gf.get("matches_n") or 0)
+    h_trail_boost = 0.075
+    a_trail_boost = 0.075
+    f14_note = ""
+    if h_gfn >= 4 or a_gfn >= 4:
+        covered += 1
+        h_cb = float(h_gf.get("comeback_pct") or 24.8) if h_gfn >= 4 else 24.8
+        h_bl = float(h_gf.get("lead_blown_pct") or 24.8) if h_gfn >= 4 else 24.8
+        h_dr = float(h_gf.get("draw_lock_pct") or 35.7) if h_gfn >= 4 else 35.7
+        a_cb = float(a_gf.get("comeback_pct") or 24.8) if a_gfn >= 4 else 24.8
+        a_bl = float(a_gf.get("lead_blown_pct") or 24.8) if a_gfn >= 4 else 24.8
+        a_dr = float(a_gf.get("draw_lock_pct") or 35.7) if a_gfn >= 4 else 35.7
+
+        # Dayanıklılık farkı (geri dönüş gücü - önde çöküş kırılganlığı) -> sınırlı λ ince ayarı
+        h_resil = h_cb - h_bl
+        a_resil = a_cb - a_bl
+        f14_h = round(max(-0.055, min(0.055, (h_resil - a_resil) * 0.0018)), 3)
+        f14_a = round(-f14_h * 0.85, 3)
+        tot_dlh += f14_h; tot_dla += f14_a
+
+        # Beraberlik kilidi eğilimi -> Dixon-Coles rho ince ayarı
+        avg_dr = 0.5 * (h_dr + a_dr)
+        tot_drho -= max(-0.008, min(0.012, (avg_dr - 35.7) * 0.0009))
+
+        # 200K simülasyonun 2. yarı son blok (b_idx==5) gerideki baskı katsayısı (takıma özgü!)
+        h_trail_boost = round(max(0.045, min(0.115, 0.075 + ((h_cb - 24.8) * 0.0015) + ((a_bl - 24.8) * 0.0015))), 4)
+        a_trail_boost = round(max(0.045, min(0.115, 0.075 + ((a_cb - 24.8) * 0.0015) + ((h_bl - 24.8) * 0.0015))), 4)
+
+        p14 = []
+        if h_gfn >= 4:
+            p14.append(f"Ev Çöküş:%{h_bl:.0f}/Dönüş:%{h_cb:.0f} ({h_gfn}m)")
+        if a_gfn >= 4:
+            p14.append(f"Dep Çöküş:%{a_bl:.0f}/Dönüş:%{a_cb:.0f} ({a_gfn}m)")
+        if avg_dr >= 41.0:
+            p14.append(f"Beraberlik Kilidi:%{avg_dr:.0f}")
+        f14_note = " | ".join(p14)
+        factors.append({"id": "F14", "name": "Maç Akışı & Kırılma DNA'sı (31K+ İzleme)", "has_data": True, "dlh": f14_h, "dla": f14_a,
+                        "note": f14_note})
+    else:
+        factors.append({"id": "F14", "name": "Maç Akışı & Kırılma DNA'sı (31K+ İzleme)", "has_data": False, "dlh": 0.0, "dla": 0.0,
+                        "note": "Bu takımlar için İY/MS kırılma DNA'sı birikiyor"})
+
     return {
         "factors": factors,
         "covered_count": covered,
-        "total_factors": 13,
-        "coverage_pct": round(min(100.0, covered / 13.0 * 100.0), 0),
+        "total_factors": 14,
+        "coverage_pct": round(min(100.0, covered / 14.0 * 100.0), 0),
         "delta_lh": round(max(-0.30, min(0.30, tot_dlh)), 3),
         "delta_la": round(max(-0.30, min(0.30, tot_dla)), 3),
         "delta_kappa": round(max(-4.5, min(2.0, tot_dkappa)), 2),
@@ -485,6 +531,9 @@ def compute_10factor_fundamentals(
         "f13_source_keys": f13_src_keys[:8],
         "f13_signal_tags": sorted(f13_sig_tags),
         "mined_alerts": mined_alerts[:4],
+        "h_trail_boost": h_trail_boost,
+        "a_trail_boost": a_trail_boost,
+        "gameflow_note": f14_note,
     }
 
 
@@ -3263,6 +3312,8 @@ def run_vectorized_football_simulation(
     referee_card_median: float = None,
     home_block_w: list = None,
     away_block_w: list = None,
+    h_trail_boost: float = 0.075,
+    a_trail_boost: float = 0.075,
 ) -> dict:
     """
     v31.0 Negatif Binom (Gamma-Poisson) + 2 Aşamalı Kümülatif İY/MS (200.000 İterasyon) +
@@ -3379,13 +3430,15 @@ def run_vectorized_football_simulation(
             mh = np.ones(n, dtype=np.float32)
             ma = np.ones(n, dtype=np.float32)
 
-            # v32.0: Gerideki takım baskısı YALNIZCA son bölümde (b_idx == 5: 76'-90+') ve 0.075 katsayısıyla!
+            # v38.0: Takım-özel dinamik son-blok (76'-90+') geri dönüş / önden çöküş tepkisi (F14)
             if b_idx == 5:
+                _htb = np.float32(max(0.045, min(0.115, float(h_trail_boost or 0.075))))
+                _atb = np.float32(max(0.045, min(0.115, float(a_trail_boost or 0.075))))
                 h_trail_1 = (diff == -1)
                 a_trail_1 = (diff == 1)
-                mh = np.where(h_trail_1, mh * (np.float32(1.0) + np.float32(0.075) * urg), mh)
+                mh = np.where(h_trail_1, mh * (np.float32(1.0) + _htb * urg), mh)
                 ma = np.where(h_trail_1, ma * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), ma)
-                ma = np.where(a_trail_1, ma * (np.float32(1.0) + np.float32(0.075) * urg), ma)
+                ma = np.where(a_trail_1, ma * (np.float32(1.0) + _atb * urg), ma)
                 mh = np.where(a_trail_1, mh * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), mh)
 
             h_big_lead = (diff >= 2) & (b_idx == 5)
@@ -3871,6 +3924,8 @@ def batch_simulate_bulletin_matches(
         la = np.clip(np.array([float(x.get("lam_a") or 1.05) for x in match_specs], dtype=np.float32), 0.20, 3.80)[:, None]
         ht_s = np.clip(np.array([float(x.get("ht_share") or 0.438) for x in match_specs], dtype=np.float32), 0.42, 0.45)[:, None]
         h2_s = np.float32(1.0) - ht_s
+        htb_arr = np.clip(np.array([float(x.get("h_trail_boost") or 0.075) for x in match_specs], dtype=np.float32), 0.045, 0.115)[:, None]
+        atb_arr = np.clip(np.array([float(x.get("a_trail_boost") or 0.075) for x in match_specs], dtype=np.float32), 0.045, 0.115)[:, None]
         rho_arr = np.clip(np.array([
             float(x.get("rho")) if x.get("rho") is not None else (-0.130 if (float(x.get("lam_h") or 1.35) + float(x.get("lam_a") or 1.05)) <= 2.35 else -0.110)
             for x in match_specs
@@ -3923,13 +3978,13 @@ def batch_simulate_bulletin_matches(
             mh = np.ones((m_cnt, n), dtype=np.float32)
             ma = np.ones((m_cnt, n), dtype=np.float32)
 
-            # v32.0: Gerideki takım baskısı YALNIZCA son çeyrekte (b_idx == 3: 71'-90+') ve 0.075 katsayısıyla!
+            # v38.0: Takım-özel dinamik son-çeyrek (71'-90+') geri dönüş / önden çöküş tepkisi (F14)
             if b_idx == 3:
                 h_tr1 = (diff == -1)
                 a_tr1 = (diff == 1)
-                mh = np.where(h_tr1, mh * (np.float32(1.0) + np.float32(0.075) * urg), mh)
+                mh = np.where(h_tr1, mh * (np.float32(1.0) + htb_arr * urg), mh)
                 ma = np.where(h_tr1, ma * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), ma)
-                ma = np.where(a_tr1, ma * (np.float32(1.0) + np.float32(0.075) * urg), ma)
+                ma = np.where(a_tr1, ma * (np.float32(1.0) + atb_arr * urg), ma)
                 mh = np.where(a_tr1, mh * np.maximum(np.float32(0.88), np.float32(1.0) - np.float32(0.035) * urg), mh)
                 mh = np.where(diff >= 2, mh * np.float32(0.88), mh)
                 ma = np.where(diff <= -2, ma * np.float32(0.88), ma)
