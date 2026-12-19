@@ -39,7 +39,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _cf_wait
 
 from database import get_conn, init_db
 
@@ -54,7 +54,7 @@ _HEADERS = {
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 _MINER_LOCK = threading.Lock()
-_GNEWS_SEM = threading.Semaphore(4)
+_GNEWS_SEM = threading.Semaphore(3)
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 # (source_key, source_name, channel, sport, lang, kind, url, trust_weight)
@@ -438,7 +438,7 @@ def _fetch_rss_or_atom(url: str, timeout: int = 6) -> list:
     req = urllib.request.Request(url, headers=_HEADERS)
     if "news.google.com" in url:
         with _GNEWS_SEM:
-            time.sleep(0.14)
+            time.sleep(0.20)
             with _OPENER.open(req, timeout=timeout) as r:
                 raw = r.read(1600000).decode("utf-8", errors="ignore")
     else:
@@ -1134,8 +1134,19 @@ def run_autonomous_data_mining_cycle(
             except Exception as e:
                 return (False, tk_tuple, [], int((time.time() - ts) * 1000), f"{type(e).__name__}: {str(e)[:70]}")
 
-        with ThreadPoolExecutor(max_workers=10) as ex:
-            results = list(ex.map(_exec_task, tasks))
+        # Sert 12 saniye üst duvar-saati sınırı (tek bir yavaş RSS sitesi tüm taramayı asla kilitleyemez!)
+        ex = ThreadPoolExecutor(max_workers=10)
+        futs = {ex.submit(_exec_task, tk): tk for tk in tasks}
+        done_f, pending_f = _cf_wait(list(futs.keys()), timeout=12.0)
+        results = []
+        for ft in done_f:
+            try:
+                results.append(ft.result(timeout=0.1))
+            except Exception as e_r:
+                results.append((False, futs[ft], [], 12000, f"{type(e_r).__name__}: {str(e_r)[:60]}"))
+        for ft in pending_f:
+            results.append((False, futs[ft], [], 12000, "Timeout: >12s"))
+        ex.shutdown(wait=False, cancel_futures=True)
 
         conn = get_conn()
         c = conn.cursor()
