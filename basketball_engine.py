@@ -231,8 +231,9 @@ def fetch_basketball_bulletin(elite_only: bool = True, enrich_limit: int = 16, f
     except Exception:
         bk_news = []
 
-    # v36.0 8-Kanal Veri Madenciliği basketbol takım sinyalleri (RealGM/Eurohoops/CBS/YouTube/Reddit)
+    # v36.0 8-Kanal Veri Madenciliği + v38.0 Çeyrek Akış DNA'sı (BASKETBALL)
     bk_mined = {}
+    bk_gameflow = {}
     try:
         init_db()
         _cm = get_conn()
@@ -242,23 +243,33 @@ def fetch_basketball_bulletin(elite_only: bool = True, enrich_limit: int = 16, f
             _nf = norm_txt(_dm.get("team_name") or "")
             if _nf:
                 bk_mined[_nf] = _dm
+        for _rg in _cm.execute("SELECT * FROM team_gameflow_dna WHERE sport='BASKETBALL'").fetchall():
+            _dg = dict(_rg)
+            bk_gameflow[_dg["team_key"]] = _dg
+            _ng = norm_txt(_dg.get("team_name") or "")
+            if _ng:
+                bk_gameflow[_ng] = _dg
         _cm.close()
     except Exception:
         bk_mined = {}
+        bk_gameflow = {}
 
-    def _lookup_bk_mined(t_name: str):
-        if not bk_mined:
+    def _lookup_bk_map(mp: dict, t_name: str):
+        if not mp:
             return None
         nf = norm_txt(t_name)
-        if nf in bk_mined:
-            return bk_mined[nf]
+        if nf in mp:
+            return mp[nf]
         for tk_part in nf.split():
-            if len(tk_part) >= 5 and tk_part in bk_mined:
-                return bk_mined[tk_part]
-        for k_m, v_m in bk_mined.items():
+            if len(tk_part) >= 5 and tk_part in mp:
+                return mp[tk_part]
+        for k_m, v_m in mp.items():
             if len(k_m) >= 5 and (k_m in nf or nf in k_m):
                 return v_m
         return None
+
+    def _lookup_bk_mined(t_name: str):
+        return _lookup_bk_map(bk_mined, t_name)
 
     out_matches = []
     for m in parsed:
@@ -308,6 +319,19 @@ def fetch_basketball_bulletin(elite_only: bool = True, enrich_limit: int = 16, f
             hl_bk = str(_ms_obj.get("top_headline") or "").strip()
             if hl_bk:
                 mined_notes.append(f"[🧠 Veri Ağı • {_lbl}] {hl_bk[:110]}")
+
+        # v38.0 Çeyrek Akışı (Q3+Q4 çöküş/geri dönüş) DNA ince ayarı
+        h_gf_bk = _lookup_bk_map(bk_gameflow, home)
+        a_gf_bk = _lookup_bk_map(bk_gameflow, away)
+        for _gfo, _is_hm, _lbl in ((h_gf_bk, True, home), (a_gf_bk, False, away)):
+            if not _gfo or int(_gfo.get("watched_events_n") or 0) < 2:
+                continue
+            q34_d = max(-1.5, min(1.5, float(_gfo.get("q34_diff_avg") or 0.0) * 0.12))
+            if abs(q34_d) >= 0.4:
+                if _is_hm: proj_h += q34_d
+                else: proj_a += q34_d
+            if _gfo.get("profile_tag"):
+                mined_notes.append(f"[{_gfo['profile_tag']} • {_lbl}] 2. Yarı ort. {float(_gfo.get('q34_diff_avg') or 0):+.1f} sayı")
 
         proj_tot = proj_h + proj_a
         proj_diff = proj_h - proj_a
