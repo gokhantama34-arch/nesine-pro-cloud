@@ -125,15 +125,18 @@ def _cache_get(key, max_age=CACHE_TTL_SECONDS):
         if item and (now - item[0]) < max_age:
             return item[1]
     try:
-        conn = get_conn()
+        import sqlite3 as _sq_c
+        from database import DB_PATH as _DBP_C
+        conn = _sq_c.connect(_DBP_C, timeout=1.5)
+        conn.execute("PRAGMA busy_timeout=1500")
         c = conn.cursor()
         c.execute("SELECT payload_json, fetched_ts FROM live_api_cache WHERE cache_key=?", (key,))
         row = c.fetchone()
         conn.close()
-        if row and (now - float(row["fetched_ts"] or 0)) < max_age:
-            val = json.loads(row["payload_json"])
+        if row and (now - float(row[1] or 0)) < max_age:
+            val = json.loads(row[0])
             with _CACHE_LOCK:
-                _MEM_CACHE[key] = (float(row["fetched_ts"]), val)
+                _MEM_CACHE[key] = (float(row[1]), val)
             return val
     except Exception:
         pass
@@ -145,8 +148,11 @@ def _cache_set(key, val):
     with _CACHE_LOCK:
         _MEM_CACHE[key] = (now, val)
     try:
+        import sqlite3 as _sq_c
+        from database import DB_PATH as _DBP_C
         raw = json.dumps(val, ensure_ascii=False)
-        conn = get_conn()
+        conn = _sq_c.connect(_DBP_C, timeout=1.5)
+        conn.execute("PRAGMA busy_timeout=1500")
         c = conn.cursor()
         c.execute(
             "INSERT OR REPLACE INTO live_api_cache (cache_key, payload_json, fetched_ts) VALUES (?, ?, ?)",
