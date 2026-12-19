@@ -1016,6 +1016,8 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
             "rho": qs.get("league_rho"),
             "ht_share": qs.get("league_ht_share") or 0.440,
             "dispersion": qs.get("league_dispersion") or 16.0,
+            "h_trail_boost": float(f10_cur.get("h_trail_boost") or 0.075),
+            "a_trail_boost": float(f10_cur.get("a_trail_boost") or 0.075),
             "is_cup": is_c_b,
             "blocked_markets": blk_mkts,
             "horizon_status": str(pb04.get("horizon_consensus") or ""),
@@ -1544,6 +1546,13 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
             mine_recent_finished_timelines(max_matches=25)
         except Exception:
             pass
+
+        # v38.0 Otonom Maç İzleme (Futbol 150+ olay & Basketbol Q1-Q4) + 31K Kırılma DNA (F14)
+        try:
+            from match_watcher import watch_recent_finished_matches
+            watch_recent_finished_matches(max_football=24, max_basketball_days=3, force=False, min_interval_sec=1800)
+        except Exception as e_mw:
+            print(f"[MATCH_WATCHER_ERR] {e_mw}")
 
         # v35.0 Canlı Basketbol (EuroLeague/NBA/BSL) 7/24 öğrenme kaydı
         try:
@@ -5470,6 +5479,7 @@ def simulate_match_engine(payload):
     ua_sim = float(((learned_sim.get("away_state_space") or {}).get("uncertainty")) or 0.25)
     ref_pen_r = float((referee_info or {}).get("penalty_rate") or 0.13)
     ref_card_m = float((referee_info or {}).get("card_median") or 4.2)
+    f10_sim = (((analysis.get("intelligence") or {}).get("quant_summary") or {}).get("factors_10") or {})
     sim_mc = run_vectorized_football_simulation(
         lam_h=sim_home_lambda,
         lam_a=sim_away_lambda,
@@ -5491,6 +5501,10 @@ def simulate_match_engine(payload):
         uncertainty_a=ua_sim,
         referee_penalty_rate=ref_pen_r,
         referee_card_median=ref_card_m,
+        home_block_w=f10_sim.get("home_block_w"),
+        away_block_w=f10_sim.get("away_block_w"),
+        h_trail_boost=float(f10_sim.get("h_trail_boost") or 0.075),
+        a_trail_boost=float(f10_sim.get("a_trail_boost") or 0.075),
     )
 
     top_5_scores = sim_mc["top_5_scores"]
