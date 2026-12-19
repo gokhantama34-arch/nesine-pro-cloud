@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v37.1 Hızlı Doğrulama & Sıfır-Kilit + Kapalı Öğrenme Veri Ağı — PC=Telefon=Bulut"
+REEF_VERSION = "Reef Harness v38.0 Otonom Maç İzleme & Kırılma DNA (F14) + 8-Kanal Veri Ağı — PC=Telefon=Bulut"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -969,6 +969,60 @@ def _init_db_impl():
         avg_delta REAL DEFAULT 0.0,
         learned_mult REAL DEFAULT 1.0,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+
+    # v38.0 Otonom Maç İzleme Raporları (Dakika-Dakika Futbol & Çeyrek Basketbol) + Takım Kırılma DNA'sı
+    c.execute("""CREATE TABLE IF NOT EXISTS match_watch_reports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        match_key TEXT UNIQUE NOT NULL,
+        sport TEXT NOT NULL DEFAULT 'FOOTBALL',
+        brid TEXT DEFAULT '',
+        match_date TEXT DEFAULT '',
+        league TEXT DEFAULT '',
+        home_team TEXT DEFAULT '',
+        away_team TEXT DEFAULT '',
+        ht_score TEXT DEFAULT '',
+        ft_score TEXT DEFAULT '',
+        quarters_json TEXT DEFAULT '',
+        flow_type TEXT DEFAULT 'STANDARD',
+        turning_points_json TEXT DEFAULT '[]',
+        key_factors_json TEXT DEFAULT '{}',
+        report_text TEXT DEFAULT '',
+        events_count INTEGER DEFAULT 0,
+        watched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_mwr_sport_date ON match_watch_reports(sport, match_date)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_mwr_flow ON match_watch_reports(flow_type)")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS team_gameflow_dna (
+        team_key TEXT NOT NULL,
+        sport TEXT NOT NULL DEFAULT 'FOOTBALL',
+        team_name TEXT DEFAULT '',
+        matches_n INTEGER DEFAULT 0,
+        ht_led_n INTEGER DEFAULT 0,
+        ht_led_won INTEGER DEFAULT 0,
+        ht_led_drew INTEGER DEFAULT 0,
+        ht_led_lost INTEGER DEFAULT 0,
+        ht_trailed_n INTEGER DEFAULT 0,
+        ht_trailed_drew INTEGER DEFAULT 0,
+        ht_trailed_won INTEGER DEFAULT 0,
+        ht_draw_n INTEGER DEFAULT 0,
+        ht_draw_stayed_draw INTEGER DEFAULT 0,
+        lead_blown_pct REAL DEFAULT 24.8,
+        comeback_pct REAL DEFAULT 24.8,
+        draw_lock_pct REAL DEFAULT 35.7,
+        late_goals_for INTEGER DEFAULT 0,
+        late_goals_against INTEGER DEFAULT 0,
+        red_cards_for INTEGER DEFAULT 0,
+        red_cards_against INTEGER DEFAULT 0,
+        var_events INTEGER DEFAULT 0,
+        gk_saves_avg REAL DEFAULT 0.0,
+        sot_pressure_2h REAL DEFAULT 0.0,
+        q34_diff_avg REAL DEFAULT 0.0,
+        watched_events_n INTEGER DEFAULT 0,
+        profile_tag TEXT DEFAULT '',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (team_key, sport)
     )""")
     _ensure_column(c, "mined_team_signals", "top_source_keys", "TEXT DEFAULT ''")
     _ensure_column(c, "miner_source_registry", "eval_count", "INTEGER DEFAULT 0")
