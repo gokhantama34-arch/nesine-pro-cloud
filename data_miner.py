@@ -54,7 +54,7 @@ _HEADERS = {
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 _MINER_LOCK = threading.Lock()
-_GNEWS_SEM = threading.Semaphore(3)
+_GNEWS_SEM = threading.Semaphore(4)
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 # (source_key, source_name, channel, sport, lang, kind, url, trust_weight)
@@ -434,11 +434,11 @@ def classify_mined_item(title: str, summary: str, body: str, channel: str, sport
     }
 
 
-def _fetch_rss_or_atom(url: str, timeout: int = 8) -> list:
+def _fetch_rss_or_atom(url: str, timeout: int = 6) -> list:
     req = urllib.request.Request(url, headers=_HEADERS)
     if "news.google.com" in url:
         with _GNEWS_SEM:
-            time.sleep(0.28)
+            time.sleep(0.14)
             with _OPENER.open(req, timeout=timeout) as r:
                 raw = r.read(1600000).decode("utf-8", errors="ignore")
     else:
@@ -1054,6 +1054,7 @@ def run_autonomous_data_mining_cycle(
     force: bool = False,
     min_interval_sec: int = 2400,
     fetch_yt_subs: bool = True,
+    max_dynamic_matches: int = 8,
 ) -> dict:
     """
     v36.0 8-Kanallı Otonom Veri Madenciliği Döngüsü:
@@ -1084,7 +1085,7 @@ def run_autonomous_data_mining_cycle(
         tasks = list(VERIFIED_MINER_SOURCES)
         extra_teams = []
         if upcoming_matches:
-            for idx, m in enumerate(upcoming_matches[:8]):
+            for idx, m in enumerate(upcoming_matches[:max(0, int(max_dynamic_matches or 0))]):
                 h = str(m.get("home") or "").strip()
                 a = str(m.get("away") or "").strip()
                 sp = "BASKETBALL" if m.get("is_basketball") else "FOOTBALL"
@@ -1133,7 +1134,7 @@ def run_autonomous_data_mining_cycle(
             except Exception as e:
                 return (False, tk_tuple, [], int((time.time() - ts) * 1000), f"{type(e).__name__}: {str(e)[:70]}")
 
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        with ThreadPoolExecutor(max_workers=10) as ex:
             results = list(ex.map(_exec_task, tasks))
 
         conn = get_conn()
