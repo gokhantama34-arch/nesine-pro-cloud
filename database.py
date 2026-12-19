@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v38.0 Otonom Maç İzleme & Kırılma DNA (F14) + 8-Kanal Veri Ağı — PC=Telefon=Bulut"
+REEF_VERSION = "Reef Harness v39.0 6+ Gol (5.5 Üst) Top-10 & Sistem + Maç İzleme DNA (F14) — PC=Telefon=Bulut"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
@@ -1024,6 +1024,44 @@ def _init_db_impl():
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (team_key, sport)
     )""")
+
+    # v39.0 6+ Gol (5.5 Üst) Tarihsel Lig & Son-10 Takım Gol DNA Tabloları
+    c.execute("""CREATE TABLE IF NOT EXISTS goals6plus_league_dna (
+        league_key TEXT PRIMARY KEY,
+        league_name TEXT DEFAULT '',
+        matches_n INTEGER DEFAULT 0,
+        avg_goals REAL DEFAULT 2.70,
+        p4_pct REAL DEFAULT 34.0,
+        p5_pct REAL DEFAULT 18.5,
+        p6_pct REAL DEFAULT 9.0,
+        p6_shrunk_pct REAL DEFAULT 9.0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS goals6plus_team_dna (
+        team_key TEXT PRIMARY KEY,
+        team_name TEXT DEFAULT '',
+        matches_n INTEGER DEFAULT 0,
+        avg_tot_all REAL DEFAULT 2.70,
+        avg_gf_all REAL DEFAULT 1.35,
+        avg_ga_all REAL DEFAULT 1.35,
+        p4_all_pct REAL DEFAULT 34.0,
+        p5_all_pct REAL DEFAULT 18.5,
+        p6_all_pct REAL DEFAULT 9.0,
+        l10_n INTEGER DEFAULT 0,
+        l10_avg_tot REAL DEFAULT 2.70,
+        l10_avg_gf REAL DEFAULT 1.35,
+        l10_avg_ga REAL DEFAULT 1.35,
+        l10_p4_pct REAL DEFAULT 34.0,
+        l10_p5_pct REAL DEFAULT 18.5,
+        l10_p6_pct REAL DEFAULT 9.0,
+        l10_home_avg_tot REAL DEFAULT 2.70,
+        l10_away_avg_tot REAL DEFAULT 2.70,
+        p6_shrunk_pct REAL DEFAULT 9.0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_g6_lg_p6 ON goals6plus_league_dna(p6_shrunk_pct DESC)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_g6_tm_l10 ON goals6plus_team_dna(l10_avg_tot DESC, l10_p6_pct DESC)")
     _ensure_column(c, "mined_team_signals", "top_source_keys", "TEXT DEFAULT ''")
     _ensure_column(c, "miner_source_registry", "eval_count", "INTEGER DEFAULT 0")
     _ensure_column(c, "miner_source_registry", "eval_hits", "INTEGER DEFAULT 0")
