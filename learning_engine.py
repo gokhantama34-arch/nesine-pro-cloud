@@ -1674,6 +1674,7 @@ def refresh_learning_snapshot():
 
     mined_sigs = {}
     miner_sig_cal = {}
+    gameflow_dna = {}
     try:
         c.execute("SELECT * FROM mined_team_signals")
         for r in c.fetchall():
@@ -1682,6 +1683,10 @@ def refresh_learning_snapshot():
         c.execute("SELECT signal_key, learned_mult FROM miner_signal_calibration")
         for r in c.fetchall():
             miner_sig_cal[str(r[0])] = max(0.25, min(1.65, float(r[1] or 1.0)))
+        c.execute("SELECT * FROM team_gameflow_dna")
+        for r in c.fetchall():
+            d = dict(r)
+            gameflow_dna[(d["team_key"], str(d.get("sport") or "FOOTBALL").upper())] = d
     except Exception:
         pass
 
@@ -1710,6 +1715,7 @@ def refresh_learning_snapshot():
         _MEMORY_SNAPSHOT["team_weather_perf"] = wx_perf
         _MEMORY_SNAPSHOT["mined_team_signals"] = mined_sigs
         _MEMORY_SNAPSHOT["miner_signal_cal"] = miner_sig_cal
+        _MEMORY_SNAPSHOT["team_gameflow_dna"] = gameflow_dna
         _MEMORY_SNAPSHOT["system_meta"] = sys_meta
         _MEMORY_SNAPSHOT["last_cycle_report"]["total_learned_matches"] = max(tot_learned, hist_corpus, cloud_learned)
         _MEMORY_SNAPSHOT["last_cycle_report"]["historical_corpus_matches"] = hist_corpus
@@ -1821,6 +1827,9 @@ def get_learned_insights_for_match(league: str, home: str, away: str):
     ms_map = _MEMORY_SNAPSHOT.get("mined_team_signals") or {}
     h_mined = ms_map.get((hkey_raw, "FOOTBALL")) or {}
     a_mined = ms_map.get((akey_raw, "FOOTBALL")) or {}
+    gf_map = _MEMORY_SNAPSHOT.get("team_gameflow_dna") or {}
+    h_gf = gf_map.get((hkey_raw, "FOOTBALL")) or {}
+    a_gf = gf_map.get((akey_raw, "FOOTBALL")) or {}
 
     return {
         "league_profile": lg_prof,
@@ -1831,6 +1840,8 @@ def get_learned_insights_for_match(league: str, home: str, away: str):
         "away_weather_perf": a_wxp,
         "home_mined_signals": h_mined,
         "away_mined_signals": a_mined,
+        "home_gameflow_dna": h_gf,
+        "away_gameflow_dna": a_gf,
         "miner_signal_cal": _MEMORY_SNAPSHOT.get("miner_signal_cal") or {},
         "league_rich": lg_rich,
         "home_profile": h_prof,
