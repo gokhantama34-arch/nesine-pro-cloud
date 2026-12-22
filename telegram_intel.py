@@ -1344,14 +1344,15 @@ def verify_telegram_signals_and_update_sources(evaluate_score_fn, conn=None) -> 
                 touched_sources.add(r["username"])
             continue
 
-        is_win, _ = evaluate_score_fn(mkt, ft_score, ht_score=ht_score or None)
-        if is_win is None:
-            # Örn. İY/MS ama İY skoru henüz yoksa
-            if mdate and mdate < void_cutoff:
+        eval_st, _ = evaluate_score_fn(mkt, ft_score, ht_score=ht_score or None)
+        if eval_st not in ("WON", "LOST"):
+            # Örn. İY/MS ama İY skoru henüz yoksa veya desteklenmeyen pazar (VOID)
+            if eval_st == "VOID" or (mdate and mdate < void_cutoff):
                 c.execute("UPDATE tg_signals SET status='VOID', actual_score=?, verified_at=? WHERE id=?", (ft_score, now_iso, sig_id))
                 touched_sources.add(r["username"])
             continue
 
+        is_win = (eval_st == "WON")
         new_st = "WON" if is_win else "LOST"
         beat_sim = 1 if (is_win and sim_info and sim_info.get("verdict_won", 1) == 0) else 0
         c.execute(
