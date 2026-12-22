@@ -1982,8 +1982,19 @@ def auto_evaluate_saved_coupons(evaluate_score_fn, window_data=None) -> int:
             continue
 
         sys_str = str(cp.get("system_type") or "").lower()
-        is_sys34 = ("sistem 3" in sys_str) and len(matches) == 4
-        is_sys234 = ("sistem 2" in sys_str) and len(matches) >= 4
+        # v40.0 Genel & Tam Sistem Kuponu Çözücüsü ("Sistem 2, 3/3", "Sistem 2, 3, 4/4", "Sistem 3, 4/10" vb.)
+        sys_ks = []
+        if "sistem" in sys_str:
+            m_sys = re.search(r"sistem\s*([\d,\s]+)(?:/(\d+))?", sys_str)
+            if m_sys:
+                nums = [int(x) for x in re.findall(r"\d+", m_sys.group(1)) if 1 <= int(x) <= len(matches)]
+                sys_ks = sorted(set(nums))
+            if not sys_ks:
+                if "sistem 2" in sys_str:
+                    sys_ks = [k for k in (2, 3, 4) if k <= len(matches)]
+                elif "sistem 3" in sys_str:
+                    sys_ks = [k for k in (3, 4) if k <= len(matches)]
+        is_system_cp = bool(sys_ks) and len(matches) >= 3
         changed = False
         cp_created_day = str(cp.get("created_at") or "")[:10]
 
@@ -2083,17 +2094,18 @@ def auto_evaluate_saved_coupons(evaluate_score_fn, window_data=None) -> int:
         won_odds_val = 0.0
         if leg_wins == 0 and leg_losses == 0 and leg_pending == 0 and leg_voids == total_m:
             new_status = "VOID"
-        elif is_sys234:
+        elif is_system_cp:
             import itertools
-            if eff_wins + leg_pending < 2:
+            min_k = min(sys_ks)
+            if eff_wins + leg_pending < min_k:
                 new_status = "LOST"
             elif leg_pending == 0:
                 if leg_wins == 0:
                     new_status = "VOID"
-                elif eff_wins >= 2:
-                    total_cols = sum(math.comb(total_m, k) for k in (2, 3, 4) if k <= total_m) or 1
+                elif eff_wins >= min_k:
+                    total_cols = sum(math.comb(total_m, k) for k in sys_ks if k <= total_m) or 1
                     won_combo_sum = 0.0
-                    for k in (2, 3, 4):
+                    for k in sys_ks:
                         if k <= len(winning_odds):
                             for comb_o in itertools.combinations(winning_odds, k):
                                 prod_v = 1.0
@@ -2102,27 +2114,6 @@ def auto_evaluate_saved_coupons(evaluate_score_fn, window_data=None) -> int:
                                 won_combo_sum += prod_v
                     won_odds_val = round(won_combo_sum / total_cols, 2)
                     new_status = "WON" if eff_wins == total_m else "PARTIAL_WON"
-                else:
-                    new_status = "LOST"
-            elif newest_date and newest_date < stale_cutoff:
-                new_status = "VOID"
-            else:
-                new_status = "PENDING"
-        elif is_sys34:
-            if leg_losses >= 2:
-                new_status = "LOST"
-            elif leg_pending == 0:
-                if leg_wins == 0:
-                    new_status = "VOID"
-                elif eff_wins == 4:
-                    new_status = "WON"
-                    o = winning_odds
-                    triples = [o[0]*o[1]*o[2], o[0]*o[1]*o[3], o[0]*o[2]*o[3], o[1]*o[2]*o[3]]
-                    quad = o[0]*o[1]*o[2]*o[3]
-                    won_odds_val = round((sum(triples) + quad) / 5.0, 2)
-                elif eff_wins == 3:
-                    new_status = "PARTIAL_WON"
-                    won_odds_val = round(winning_odds[0] * winning_odds[1] * winning_odds[2], 2)
                 else:
                     new_status = "LOST"
             elif newest_date and newest_date < stale_cutoff:
@@ -3034,7 +3025,11 @@ def run_simulation_postmortem_autopsy(conn=None) -> dict:
         WHERE s.status='VERIFIED'
           AND a.id IS NULL
           AND s.actual_score IS NOT NULL AND INSTR(s.actual_score, '-') > 0
-          AND (COALESCE(s.verdict_won, 1) = 0 OR COALESCE(s.analysis_won, 1) = 0 OR COALESCE(s.xg_mae, 0.0) >= 1.25)
+          AND (
+              (COALESCE(s.verdict_won, 1) = 0 AND UPPER(COALESCE(s.sim_verdict, '')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(s.sim_verdict, '')) NOT LIKE '%PAS GEC%')
+              OR (COALESCE(s.analysis_won, 1) = 0 AND UPPER(COALESCE(s.analysis_pred, '')) NOT LIKE '%PAS GEÇ%')
+              OR COALESCE(s.xg_mae, 0.0) >= 1.35
+          )
         ORDER BY s.match_date DESC, s.id DESC
     """).fetchall()
 
@@ -3249,12 +3244,13 @@ def maybe_auto_retrain_ml_ensemble(conn=None, min_new_verified: int = 150) -> di
         try:
             from ml_ensemble import train_and_persist_ml_ensemble
             ml_res = train_and_persist_ml_ensemble(conn) or {}
-            retrained = True
+            retrained = bool(ml_res.get("ok") and not ml_res.get("skipped"))
             c.execute("""INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at)
                 VALUES ('last_ml_retrain_verified_cnt', ?, CURRENT_TIMESTAMP)""", (str(cur_ver),))
-            c.execute("""INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at)
-                VALUES ('last_ml_retrain_at', ?, CURRENT_TIMESTAMP)""",
-                (datetime.datetime.now(datetime.timezone.utc).isoformat(),))
+            if retrained:
+                c.execute("""INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at)
+                    VALUES ('last_ml_retrain_at', ?, CURRENT_TIMESTAMP)""",
+                    (datetime.datetime.now(datetime.timezone.utc).isoformat(),))
         except Exception as e:
             ml_res = {"error": str(e)}
     elif prev_ver == 0 and cur_ver > 0:
@@ -4352,10 +4348,11 @@ def get_simulation_calibration_report(force_refresh: bool = False):
     c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='PENDING' AND source_type='FULL_BULLETIN'")
     cal_dict["pending_full_bulletin"] = c.fetchone()[0] or 0
 
-    # Tüm doğrulanmış bülten + simülasyon karnesi (çoklu pazar + elit lig ayrımı + Brier)
+    # Tüm doğrulanmış bülten + simülasyon karnesi (v40.0: PAS GEÇ ayrı raporlanır, oynanan karar isabetini yapay düşürmez!)
     c.execute("""SELECT
         COUNT(*) as tot,
-        SUM(CASE WHEN verdict_won=1 THEN 1 ELSE 0 END) as v_w,
+        SUM(CASE WHEN UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%' THEN 1 ELSE 0 END) as played_tot,
+        SUM(CASE WHEN verdict_won=1 AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%' THEN 1 ELSE 0 END) as v_w,
         SUM(CASE WHEN analysis_pred IS NOT NULL AND analysis_pred != '' THEN 1 ELSE 0 END) as an_tot,
         SUM(CASE WHEN analysis_pred IS NOT NULL AND analysis_pred != '' AND analysis_won=1 THEN 1 ELSE 0 END) as an_w,
         SUM(CASE WHEN is_elite=1 AND analysis_pred IS NOT NULL AND analysis_pred != '' THEN 1 ELSE 0 END) as el_tot,
@@ -4370,15 +4367,19 @@ def get_simulation_calibration_report(force_refresh: bool = False):
         FROM simulation_logs WHERE status='VERIFIED'""")
     fb = dict(c.fetchone() or {})
     tot_v = int(fb.get("tot") or 0)
+    played_v = int(fb.get("played_tot") or 0)
+    pas_gec_v = max(0, tot_v - played_v)
     an_tot = int(fb.get("an_tot") or 0)
     el_tot = int(fb.get("el_tot") or 0)
     ht_tot = int(fb.get("ht_tot") or 0)
 
     full_bulletin_stats = {
         "total_verified": tot_v,
+        "played_verified": played_v,
+        "pas_gec_count": pas_gec_v,
         "pending_total": cal_dict["pending_simulations"],
         "pending_full_bulletin": cal_dict["pending_full_bulletin"],
-        "verdict_acc_pct": round((fb.get("v_w") or 0) / tot_v * 100.0, 1) if tot_v else 0.0,
+        "verdict_acc_pct": round((fb.get("v_w") or 0) / played_v * 100.0, 1) if played_v else 0.0,
         "analysis_sample": an_tot,
         "analysis_acc_pct": round((fb.get("an_w") or 0) / an_tot * 100.0, 1) if an_tot else 0.0,
         "elite_sample": el_tot,
@@ -4648,6 +4649,12 @@ def verify_pending_coupons_and_predictions_fast(perform_autopsy_fn, evaluate_sco
             pass
 
     updated_coupons = auto_evaluate_saved_coupons(evaluate_score_fn, window_data=window)
+    bk_ver = {}
+    try:
+        from basketball_engine import verify_pending_basketball_logs
+        bk_ver = verify_pending_basketball_logs(max_check=25) or {}
+    except Exception:
+        bk_ver = {}
     f13_ver = {}
     try:
         from data_miner import verify_mined_signals_and_update_weights
@@ -6194,17 +6201,22 @@ def sync_football_data_co_uk_incremental(force: bool = False, min_interval_sec: 
 
     from database import init_db as _init_db
     _init_db()
-    conn = get_conn()
-    c = conn.cursor()
     now_ts = time.time()
     if not force:
+        conn_chk = None
         try:
-            row = c.execute("SELECT meta_value FROM system_meta WHERE meta_key='last_football_data_sync_ts'").fetchone()
+            conn_chk = get_conn()
+            row = conn_chk.execute("SELECT meta_value FROM system_meta WHERE meta_key='last_football_data_sync_ts'").fetchone()
             if row and row[0] and (now_ts - float(row[0])) < float(min_interval_sec):
-                conn.close()
                 return {"ok": True, "skipped_fresh": True}
         except Exception:
             pass
+        finally:
+            if conn_chk is not None:
+                try:
+                    conn_chk.close()
+                except Exception:
+                    pass
 
     ctx = _ssl.create_default_context()
     opener = _ur.build_opener(_ur.ProxyHandler({}), _ur.HTTPSHandler(context=ctx))
@@ -6346,45 +6358,59 @@ def sync_football_data_co_uk_incremental(force: bool = False, min_interval_sec: 
             except Exception:
                 continue
 
+    # Tüm 47 HTTP indirmesi bitti — SQLite bağlantısını yalnızca kısa toplu yazma (~150 ms) için aç!
     inserted_matches = 0
-    if new_matches:
-        before_cnt = c.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone()[0] or 0
-        c.executemany("""INSERT OR IGNORE INTO processed_learning_matches
-            (match_uid, match_date, league, home, away, ft_score, ht_score)
-            VALUES (?, ?, ?, ?, ?, ?, ?)""", new_matches)
-        after_cnt = c.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone()[0] or 0
-        inserted_matches = max(0, after_cnt - before_cnt)
-
-    # Mevcut Sportradar penaltı ortalamalarını koruyarak hakem profillerini güncelle
-    existing_ref_pen = {}
-    try:
-        for r in c.execute("SELECT ref_key, avg_penalties FROM referee_profiles").fetchall():
-            existing_ref_pen[r["ref_key"]] = float(r["avg_penalties"] or 0.24)
-    except Exception:
-        pass
-
     ref_rows = []
-    for rkey, ra in ref_agg.items():
-        if ra["n"] < 3:
-            continue
-        avg_y = round(ra["y"] / ra["yn"], 2) if ra["yn"] >= 3 else 4.1
-        avg_r = round(ra["r"] / ra["rn"], 3) if ra["rn"] >= 3 else 0.18
-        avg_g = round(ra["g"] / ra["n"], 2)
-        # Varsa Sportradar penaltı oranını koru, yoksa kart yoğunluğundan dengeli prior (0.16..0.38)
-        est_pen = existing_ref_pen.get(rkey)
-        if est_pen is None or abs(est_pen - 0.24) < 1e-4:
-            est_pen = round(max(0.16, min(0.38, 0.24 + (avg_y - 4.1) * 0.022 + (avg_r - 0.18) * 0.12)), 3)
-        ref_rows.append((rkey, ra["name"], ra["n"], avg_y, avg_r, est_pen, avg_g))
+    conn = get_conn()
+    try:
+        c = conn.cursor()
+        if new_matches:
+            before_cnt = c.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone()[0] or 0
+            c.executemany("""INSERT OR IGNORE INTO processed_learning_matches
+                (match_uid, match_date, league, home, away, ft_score, ht_score)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""", new_matches)
+            after_cnt = c.execute("SELECT COUNT(*) FROM processed_learning_matches").fetchone()[0] or 0
+            inserted_matches = max(0, after_cnt - before_cnt)
 
-    if ref_rows:
-        c.executemany("""INSERT OR REPLACE INTO referee_profiles
-            (ref_key, ref_name, matches, avg_yellows, avg_reds, avg_penalties, avg_goals, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", ref_rows)
+        # Mevcut Sportradar penaltı ortalamalarını koruyarak hakem profillerini güncelle
+        existing_ref_pen = {}
+        try:
+            for r in c.execute("SELECT ref_key, avg_penalties FROM referee_profiles").fetchall():
+                existing_ref_pen[r["ref_key"]] = float(r["avg_penalties"] or 0.24)
+        except Exception:
+            pass
 
-    c.execute("""INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at)
-        VALUES ('last_football_data_sync_ts', ?, CURRENT_TIMESTAMP)""", (str(round(now_ts, 1)),))
-    conn.commit()
-    conn.close()
+        for rkey, ra in ref_agg.items():
+            if ra["n"] < 3:
+                continue
+            avg_y = round(ra["y"] / ra["yn"], 2) if ra["yn"] >= 3 else 4.1
+            avg_r = round(ra["r"] / ra["rn"], 3) if ra["rn"] >= 3 else 0.18
+            avg_g = round(ra["g"] / ra["n"], 2)
+            # Varsa Sportradar penaltı oranını koru, yoksa kart yoğunluğundan dengeli prior (0.16..0.38)
+            est_pen = existing_ref_pen.get(rkey)
+            if est_pen is None or abs(est_pen - 0.24) < 1e-4:
+                est_pen = round(max(0.16, min(0.38, 0.24 + (avg_y - 4.1) * 0.022 + (avg_r - 0.18) * 0.12)), 3)
+            ref_rows.append((rkey, ra["name"], ra["n"], avg_y, avg_r, est_pen, avg_g))
+
+        if ref_rows:
+            c.executemany("""INSERT OR REPLACE INTO referee_profiles
+                (ref_key, ref_name, matches, avg_yellows, avg_reds, avg_penalties, avg_goals, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""", ref_rows)
+
+        c.execute("""INSERT OR REPLACE INTO system_meta (meta_key, meta_value, updated_at)
+            VALUES ('last_football_data_sync_ts', ?, CURRENT_TIMESTAMP)""", (str(round(now_ts, 1)),))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
     try:
         refresh_learning_snapshot()
     except Exception:
