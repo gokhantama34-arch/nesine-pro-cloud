@@ -753,15 +753,16 @@ def verify_web_intel_signals_and_update_sources(evaluate_score_fn, conn=None) ->
                 c.execute("UPDATE web_intel_signals SET status='VOID', verified_at=? WHERE id=?", (now_iso, sig_id))
             continue
 
-        is_win, _ = evaluate_score_fn(mkt, ft_score, ht_score=ht_score or None)
-        if is_win is None:
-            if mdate and mdate < void_cutoff:
+        eval_st, _ = evaluate_score_fn(mkt, ft_score, ht_score=ht_score or None)
+        if eval_st not in ("WON", "LOST"):
+            if eval_st == "VOID" or (mdate and mdate < void_cutoff):
                 c.execute(
                     "UPDATE web_intel_signals SET status='VOID', actual_score=?, verified_at=? WHERE id=?",
                     (ft_score, now_iso, sig_id),
                 )
             continue
 
+        is_win = (eval_st == "WON")
         new_st = "WON" if is_win else "LOST"
         beat_sim = 1 if (is_win and sim_info and sim_info.get("verdict_won", 1) == 0) else 0
         c.execute(
