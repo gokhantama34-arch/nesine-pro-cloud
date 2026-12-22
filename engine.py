@@ -138,10 +138,8 @@ def invalidate_all_prediction_caches():
     except Exception:
         pass
     try:
-        conn = get_conn()
-        conn.execute("DELETE FROM live_api_cache WHERE cache_key LIKE 'nesine_bk_bul_v1_%'")
-        conn.commit()
-        conn.close()
+        from live_data import clear_live_cache_prefix
+        clear_live_cache_prefix("nesine_bk_bul_v1_")
     except Exception:
         pass
     try:
@@ -1515,39 +1513,50 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
         ml_ret = {}
         tg_ver = {}
         web_ver = {}
+        conn_post = None
         try:
-            conn = get_conn()
-            aut_res = run_simulation_postmortem_autopsy(conn)
+            conn_post = get_conn()
+            aut_res = run_simulation_postmortem_autopsy(conn_post)
             try:
-                tg_ver = verify_telegram_signals_and_update_sources(evaluate_score_vs_prediction, conn)
+                tg_ver = verify_telegram_signals_and_update_sources(evaluate_score_vs_prediction, conn_post)
             except Exception as e_tg:
                 print(f"[TG_VERIFY_ERR] {e_tg}")
                 tg_ver = {}
             try:
-                web_ver = verify_web_intel_signals_and_update_sources(evaluate_score_vs_prediction, conn)
+                web_ver = verify_web_intel_signals_and_update_sources(evaluate_score_vs_prediction, conn_post)
             except Exception as e_web:
                 print(f"[WEB_VERIFY_ERR] {e_web}")
                 web_ver = {}
             try:
                 from data_miner import verify_mined_signals_and_update_weights
-                verify_mined_signals_and_update_weights(conn)
+                verify_mined_signals_and_update_weights(conn_post)
             except Exception as e_mv:
                 print(f"[MINER_VERIFY_ERR] {e_mv}")
-            em_res = rebuild_error_memory(conn)
-            ml_ret = maybe_auto_retrain_ml_ensemble(conn, min_new_verified=150)
+            em_res = rebuild_error_memory(conn_post)
+            ml_ret = maybe_auto_retrain_ml_ensemble(conn_post, min_new_verified=150)
             try:
                 from learning_engine import cleanup_duplicate_predictions
-                cleanup_duplicate_predictions(conn)
+                cleanup_duplicate_predictions(conn_post)
             except Exception:
                 pass
             try:
-                recalc_stats(conn)
+                recalc_stats(conn_post)
             except Exception:
                 pass
-            conn.commit()
-            conn.close()
+            conn_post.commit()
         except Exception as e_cyc:
             print(f"[AUTOPSY_POST_ERR] {e_cyc}")
+            if conn_post is not None:
+                try:
+                    conn_post.rollback()
+                except Exception:
+                    pass
+        finally:
+            if conn_post is not None:
+                try:
+                    conn_post.close()
+                except Exception:
+                    pass
 
         # v35.0 Biten elit maçların 6-blok gol/kart-sertlik timeline + hava hafızası madenciliği
         try:
@@ -1570,10 +1579,11 @@ def run_30m_autonomous_cycle(runs_per_match=200000, direct_budget=600, send_tele
         except Exception as e_g6:
             print(f"[GOALS6PLUS_DNA_ERR] {e_g6}")
 
-        # v35.0 Canlı Basketbol (EuroLeague/NBA/BSL) 7/24 öğrenme kaydı
+        # v35.0 Canlı Basketbol (EuroLeague/NBA/BSL) 7/24 öğrenme + v40.0 otomatik doğrulama
         try:
-            from basketball_engine import generate_basketball_coupons
+            from basketball_engine import generate_basketball_coupons, verify_pending_basketball_logs
             generate_basketball_coupons(save_logs=True)
+            verify_pending_basketball_logs(max_check=30)
         except Exception:
             pass
 
@@ -4257,9 +4267,10 @@ def _generate_top10_draw_coupon_impl(date_scope="ALL", elite_only=True, save_to_
                 continue
             if o1 <= 1.02 or ox <= 1.05 or o2 <= 1.02 or u25 <= 1.22 or o25 <= 1.10:
                 continue
-            # KURAL 5 (v32.0): Beraberlik Matematiksel Koruması:
+            # KURAL 5 (v32.0 / v40.0): Beraberlik Matematiksel Koruması:
             # 1) Favori oranı 2.15 altında olan (net favorili) maçlar KESİNLİKLE elenir!
-            if min(o1, o2) < 2.15:
+            # 2) v40.0: Beraberlik oranı 2.55 altı olan aşırı basık alt-lig oranları (örn. @2.22 İran 2. Lig) elenir ki Sistem 2/3 net kâr üretsin!
+            if min(o1, o2) < 2.15 or ox < 2.55:
                 continue
             if abs(o1 - o2) > 1.60 and u25 > 1.92:
                 continue
@@ -4763,8 +4774,30 @@ def evaluate_score_vs_prediction(prediction_str, actual_score, ht_score=None):
         if not ok:
             reasons_failed.append(f"Beraberlik beklentisi {actual_score} ile bozuldu (-> KURAL-72 taraf analizi)")
 
-    # Gol barajı kontrolleri
-    if "İY 0.5 ÜST" in p or "IY 0.5 UST" in p:
+    # v40.0 İlk Yarı Sonucu (1.Y Sonucu 1/X/2) & İY 1.5 Alt/Üst kontrolleri
+    m_1y = re.search(r"1\.?Y\s*SONUCU\s*([12X])", p)
+    if m_1y:
+        if ht_h is not None and ht_a is not None:
+            real_ht = "1" if ht_h > ht_a else ("2" if ht_a > ht_h else "X")
+            ok = (real_ht == m_1y.group(1))
+            checks.append(ok)
+            if not ok:
+                reasons_failed.append(f"İlk yarı {ht_h}-{ht_a} ({real_ht}) bitti, 1.Y Sonucu {m_1y.group(1)} gelmedi")
+        else:
+            return None, "1.Y Sonucu kontrolü için İlk Yarı skoru bekleniyor."
+
+    if "İY 1.5 ÜST" in p or "IY 1.5 UST" in p:
+        if ht_h is not None and ht_a is not None:
+            ok = (ht_h + ht_a) >= 2
+            checks.append(ok)
+            if not ok:
+                reasons_failed.append(f"İlk yarı {ht_h}-{ht_a} bitti, İY 1.5 Üst gelmedi")
+        elif tot_goals < 2:
+            checks.append(False)
+            reasons_failed.append(f"Maç {actual_score} bitti, İY 1.5 Üst gelmedi")
+        else:
+            return None, "İY 1.5 Üst kontrolü için İlk Yarı skoru bekleniyor."
+    elif "İY 0.5 ÜST" in p or "IY 0.5 UST" in p:
         if ht_h is not None and ht_a is not None:
             ok = (ht_h + ht_a) >= 1
             checks.append(ok)
@@ -4774,8 +4807,52 @@ def evaluate_score_vs_prediction(prediction_str, actual_score, ht_score=None):
             checks.append(False)
             reasons_failed.append("Maç 0-0 bitti, İY 0.5 Üst gelmedi")
         else:
-            checks.append(True)
-    if "1.5 ALT" in p and "İY" not in p:
+            return None, "İY 0.5 Üst kontrolü için İlk Yarı skoru bekleniyor."
+
+    # Takım gol barajları (Ev 0.5/1.5 Üst, Dep 0.5/1.5 Üst) & Toplam Gol Aralığı (0-1, 2-3, 4-5)
+    is_team_goal_mkt = False
+    if re.search(r"\bEV\.?\s*1[.,]5\s*[ÜU]ST", p):
+        is_team_goal_mkt = True
+        ok = h_goals >= 2
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Ev sahibi {h_goals} gol attı ({actual_score}), Ev 1.5 Üst gelmedi")
+    elif re.search(r"\bEV\.?\s*0[.,]5\s*[ÜU]ST", p):
+        is_team_goal_mkt = True
+        ok = h_goals >= 1
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Ev sahibi gol atamadı ({actual_score}), Ev 0.5 Üst gelmedi")
+    elif re.search(r"\bDEP\.?\s*1[.,]5\s*[ÜU]ST", p):
+        is_team_goal_mkt = True
+        ok = a_goals >= 2
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Deplasman {a_goals} gol attı ({actual_score}), Dep 1.5 Üst gelmedi")
+    elif re.search(r"\bDEP\.?\s*0[.,]5\s*[ÜU]ST", p):
+        is_team_goal_mkt = True
+        ok = a_goals >= 1
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Deplasman gol atamadı ({actual_score}), Dep 0.5 Üst gelmedi")
+
+    if "0-1 GOL" in p or "TG 0-1" in p:
+        ok = tot_goals <= 1
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Toplam {tot_goals} gol çıktı ({actual_score}), 0-1 Gol aralığı aşıldı")
+    elif "2-3 GOL" in p or "TG 2-3" in p:
+        ok = 2 <= tot_goals <= 3
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Toplam {tot_goals} gol çıktı ({actual_score}), 2-3 Gol aralığı tutmadı")
+    elif "4-5 GOL" in p or "TG 4-5" in p:
+        ok = 4 <= tot_goals <= 5
+        checks.append(ok)
+        if not ok:
+            reasons_failed.append(f"Toplam {tot_goals} gol çıktı ({actual_score}), 4-5 Gol aralığı tutmadı")
+
+    if not is_team_goal_mkt and "1.5 ALT" in p and "İY" not in p and "IY" not in p:
         ok = tot_goals < 2
         checks.append(ok)
         if not ok:
@@ -4795,22 +4872,22 @@ def evaluate_score_vs_prediction(prediction_str, actual_score, ht_score=None):
         checks.append(ok)
         if not ok:
             reasons_failed.append(f"Toplam {tot_goals} gol çıkınca 4.5 Alt tavanı aşıldı")
-    if "1.5 ÜST" in p and "İY" not in p:
+    if not is_team_goal_mkt and ("1.5 ÜST" in p or "1.5 UST" in p) and "İY" not in p and "IY" not in p:
         ok = tot_goals >= 2
         checks.append(ok)
         if not ok:
             reasons_failed.append(f"Maç {actual_score} (tek gol/0-0) bitti, 1.5 Üst gelmedi")
-    if "2.5 ÜST" in p:
+    if "2.5 ÜST" in p or "2.5 UST" in p:
         ok = tot_goals >= 3
         checks.append(ok)
         if not ok:
             reasons_failed.append(f"Maç {actual_score} ({tot_goals} gol) bitti, 2.5 Üst tek golle kaçtı")
-    if "3.5 ÜST" in p:
+    if "3.5 ÜST" in p or "3.5 UST" in p:
         ok = tot_goals >= 4
         checks.append(ok)
         if not ok:
             reasons_failed.append(f"Maç {actual_score} bitti, 3.5 Üst barajı aşılamadı")
-    if "4.5 ÜST" in p:
+    if "4.5 ÜST" in p or "4.5 UST" in p or "5+ GOL" in p:
         ok = tot_goals >= 5
         checks.append(ok)
         if not ok:
@@ -4836,7 +4913,10 @@ def evaluate_score_vs_prediction(prediction_str, actual_score, ht_score=None):
         if not ok:
             reasons_failed.append(f"Karşılıklı gol oldu ({actual_score}), KG Yok kırıldı")
 
-    won = all(checks) if checks else True
+    # v40.0 Kritik Güvenlik: Hiçbir pazar eşleşmediyse ASLA sahte WON döndürme!
+    if not checks:
+        return "VOID", f"Desteklenmeyen / belirsiz pazar biçimi ('{prediction_str}') -> VOID"
+    won = all(checks)
     if won:
         ht_tag = f" (İY {ht_h}-{ht_a})" if ht_h is not None else ""
         diag = f"{actual_score}{ht_tag} skoru ile '{prediction_str}' tahmini TAM İSABET (TUTTU)!"
