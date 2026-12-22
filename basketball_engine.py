@@ -439,16 +439,17 @@ def generate_basketball_coupons(save_logs: bool = True) -> dict:
         bp = m.get("best_pick")
         if not bp:
             continue
-        # Sadece gerçek Sportradar formu doğrulanmış + yüksek olasılık/edge maçları
-        if m.get("has_form") and bp["p_true"] >= 58.0 and bp["edge_pp"] >= -1.0 and 1.24 <= bp["odd"] <= 2.10:
+        # v40.0 Gerçek Basketbol Otopsi Dersi (13/23 @1.30 = -%26 ROI):
+        # @1.28-@1.35 düşük oranlı favoriler tek sürprizde 3 kazancı siler; yalnızca pozitif piyasa üstünlüklü
+        # (edge_pp >= +1.5) ve dengeli oranlı (1.45-2.25) form onaylı seçimler alınır!
+        if m.get("has_form") and bp["p_true"] >= 62.0 and bp["edge_pp"] >= 1.5 and 1.45 <= bp["odd"] <= 2.25:
             eligible.append(m)
     if len(eligible) < 2:
-        # Formsuz ama güçlü EuroLeague/NBA piyasa adaylarını yalnızca bilgi amaçlı tamamla
         for m in (bul.get("matches") or []):
             if m in eligible:
                 continue
             bp = m.get("best_pick")
-            if bp and bp["p_true"] >= 64.0 and 1.24 <= bp["odd"] <= 1.85 and m.get("market_count", 0) >= 60:
+            if bp and bp["p_true"] >= 66.0 and bp["edge_pp"] >= 0.5 and 1.42 <= bp["odd"] <= 2.15 and m.get("market_count", 0) >= 60:
                 eligible.append(m)
 
     coupons = []
@@ -498,6 +499,7 @@ def generate_basketball_coupons(save_logs: bool = True) -> dict:
         })
 
     if save_logs and eligible:
+        conn = None
         try:
             init_db()
             conn = get_conn()
@@ -511,14 +513,225 @@ def generate_basketball_coupons(save_logs: bool = True) -> dict:
                     (mk, x["brid"], x["match_date"], x["league"], x["home"], x["away"],
                      bp["market"], bp["odd"], bp["p_true"], bp["p_mkt"], x["proj_home"], x["proj_away"]))
             conn.commit()
-            conn.close()
         except Exception:
-            pass
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     return {
         "ok": True,
         "coupons": coupons,
         "eligible_count": len(eligible),
         "total_elite_basketball": bul.get("count", 0),
+        "performance": get_basketball_performance_summary(),
         "disclaimer": "Sonuçlar istatistiksel simülasyondur, tahmin veya garanti değildir.",
     }
+
+
+def _evaluate_basketball_pick(pick_market: str, h_pts: int, a_pts: int):
+    """Basketbol tahminini (MS 1/2 UZD, Toplam Sayı Üst/Alt, Handikap) gerçek skorla (uzatma dahil) doğrular."""
+    import re as _re
+    p = str(pick_market or "").upper().strip()
+    tot = int(h_pts) + int(a_pts)
+    if "MS 1" in p:
+        m_hc = _re.search(r"\(([+-]?\d+(?:[.,]\d+)?)\)", p)
+        if m_hc:
+            hc = float(m_hc.group(1).replace(",", "."))
+            return "WON" if (h_pts + hc) > a_pts else "LOST"
+        return "WON" if h_pts > a_pts else "LOST"
+    if "MS 2" in p:
+        m_hc = _re.search(r"\(([+-]?\d+(?:[.,]\d+)?)\)", p)
+        if m_hc:
+            hc = float(m_hc.group(1).replace(",", "."))
+            return "WON" if (a_pts + hc) > h_pts else "LOST"
+        return "WON" if a_pts > h_pts else "LOST"
+    m_ou = _re.search(r"(\d+(?:[.,]\d+)?)\s*(ÜST|UST|ALT)", p)
+    if m_ou:
+        line = float(m_ou.group(1).replace(",", "."))
+        is_over = m_ou.group(2) in ("ÜST", "UST")
+        if is_over:
+            return "WON" if tot > line else "LOST"
+        return "WON" if tot < line else "LOST"
+    m_h = _re.search(r"(EV|DEP)[^0-9+-]*([+-]?\d+(?:[.,]\d+)?)", p)
+    if m_h:
+        side = m_h.group(1)
+        hc = float(m_h.group(2).replace(",", "."))
+        if side == "EV":
+            return "WON" if (h_pts + hc) > a_pts else "LOST"
+        return "WON" if (a_pts + hc) > h_pts else "LOST"
+    return "VOID"
+
+
+def _fetch_sr_basket_result(brid: str) -> dict:
+    if not brid:
+        return {}
+    url = f"https://stats.fn.sportradar.com/nesine/tr/Europe:Istanbul/gismo/match_info/{brid}"
+    js = http_get_json(url, timeout=8)
+    try:
+        doc = ((js or {}).get("doc") or [{}])[0].get("data") or {}
+        m = doc.get("match") or {}
+        st = m.get("status") or {}
+        st_id = int(st.get("_id") or 0)
+        st_name = str(st.get("name") or "").lower()
+        if st_id in (50, 60, 70, 80) or any(w in st_name for w in ("ertel", "iptal", "postpon", "cancel")):
+            return {"postponed": True}
+        res = m.get("result") or {}
+        h_s = res.get("home")
+        a_s = res.get("away")
+        is_fin = (st_id == 100 or st_id == 110 or "son" in st_name or "bitti" in st_name or "ended" in st_name or "aet" in st_name or "uzat" in st_name)
+        if is_fin and h_s is not None and a_s is not None:
+            return {"finished": True, "home": int(h_s), "away": int(a_s), "score": f"{int(h_s)}-{int(a_s)}"}
+    except Exception:
+        pass
+    return {}
+
+
+def verify_pending_basketball_logs(conn=None, max_check: int = 30) -> dict:
+    """
+    v40.0 Otonom Basketbol Doğrulama Motoru:
+    `basketball_logs` tablosundaki PENDING tahminleri paralel Sportradar BRID sorgusuyla
+    (uzatma dahil resmi skor) doğrular; WON/LOST/VOID işler ve kapalı öğrenme istatistiği üretir.
+    """
+    init_db()
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
+    try:
+        today_iso = datetime.date.today().isoformat()
+        pend = [
+            dict(r) for r in conn.execute("""
+                SELECT match_key, brid, match_date, home_team, away_team, pick_market, pick_odd
+                FROM basketball_logs
+                WHERE status='PENDING' AND match_date <= ?
+                ORDER BY match_date ASC
+                LIMIT ?
+            """, (today_iso, int(max_check))).fetchall()
+        ]
+    finally:
+        if own_conn:
+            conn.close()
+            conn = None
+
+    if not pend:
+        return {"ok": True, "checked": 0, "verified": 0, "won": 0, "lost": 0, "voided": 0}
+
+    brids = list({str(r["brid"]) for r in pend if r.get("brid")})
+    res_map = {}
+    if brids:
+        try:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for b_id, r_obj in zip(brids, ex.map(_fetch_sr_basket_result, brids)):
+                    if r_obj:
+                        res_map[b_id] = r_obj
+        except Exception:
+            pass
+
+    stale_cut = (datetime.date.today() - datetime.timedelta(days=4)).isoformat()
+    verified_n, won_n, lost_n, void_n = 0, 0, 0, 0
+    if own_conn:
+        conn = get_conn()
+    try:
+        c = conn.cursor()
+        for r in pend:
+            mk = r["match_key"]
+            brid = str(r.get("brid") or "")
+            mdate = str(r.get("match_date") or "")[:10]
+            info = res_map.get(brid) or {}
+            if info.get("finished"):
+                st = _evaluate_basketball_pick(r["pick_market"], info["home"], info["away"])
+                won_flag = 1 if st == "WON" else (0 if st == "LOST" else None)
+                c.execute("""
+                    UPDATE basketball_logs
+                    SET status=?, actual_score=?, won=?, verified_at=CURRENT_TIMESTAMP
+                    WHERE match_key=?
+                """, (st, info["score"], won_flag, mk))
+                if st == "WON":
+                    won_n += 1
+                    verified_n += 1
+                elif st == "LOST":
+                    lost_n += 1
+                    verified_n += 1
+                else:
+                    void_n += 1
+            elif info.get("postponed") or (mdate and mdate < stale_cut):
+                c.execute("""
+                    UPDATE basketball_logs
+                    SET status='VOID', actual_score='İPTAL/ARŞİV', verified_at=CURRENT_TIMESTAMP
+                    WHERE match_key=?
+                """, (mk,))
+                void_n += 1
+        if own_conn:
+            conn.commit()
+    except Exception:
+        if own_conn and conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if own_conn and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "checked": len(pend),
+        "verified": verified_n,
+        "won": won_n,
+        "lost": lost_n,
+        "voided": void_n,
+    }
+
+
+def get_basketball_performance_summary(conn=None) -> dict:
+    """Basketbol tahminlerinin doğrulanmış isabet oranı & ROI özetini döndürür."""
+    own_conn = conn is None
+    try:
+        init_db()
+        if own_conn:
+            conn = get_conn()
+        rows = conn.execute("SELECT status, pick_odd FROM basketball_logs").fetchall()
+        won, lost, pend, void_c = 0, 0, 0, 0
+        roi_sum = 0.0
+        for r in rows:
+            st = str(r[0] or "")
+            od = float(r[1] or 1.35)
+            if st == "WON":
+                won += 1
+                roi_sum += (od - 1.0)
+            elif st == "LOST":
+                lost += 1
+                roi_sum -= 1.0
+            elif st == "PENDING":
+                pend += 1
+            else:
+                void_c += 1
+        tot = won + lost
+        return {
+            "total_verified": tot,
+            "wins": won,
+            "losses": lost,
+            "pending": pend,
+            "void": void_c,
+            "accuracy_pct": round(100.0 * won / tot, 1) if tot else 0.0,
+            "roi_pct": round(100.0 * roi_sum / tot, 1) if tot else 0.0,
+        }
+    except Exception:
+        return {"total_verified": 0, "wins": 0, "losses": 0, "pending": 0, "void": 0, "accuracy_pct": 0.0, "roi_pct": 0.0}
+    finally:
+        if own_conn and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
