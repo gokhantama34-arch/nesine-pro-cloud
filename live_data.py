@@ -36,7 +36,27 @@ from database import get_conn
 
 _MEM_CACHE = {}
 _CACHE_LOCK = threading.Lock()
+_CACHE_DB_LOCK = threading.Lock()
 CACHE_TTL_SECONDS = 1500  # 25 dakika canlı önbellek
+
+
+def _get_live_cache_db_path():
+    """
+    v39.1: Geçici 25 dk HTTP önbelleğini Google Drive içindeki `match_history.db`'den tamamen ayırır!
+    8 paralel Sportradar/ESPN iş parçacığının `match_history.db`'ye aynı anda yazıp kilit (-journal)
+    bırakmasını kalıcı olarak engeller (yerel temp dizininde WAL modu).
+    """
+    import tempfile as _tf
+    return os.path.join(_tf.gettempdir(), "nesine_pro_live_cache.db")
+
+
+def _open_cache_conn():
+    import sqlite3 as _sq_c
+    conn = _sq_c.connect(_get_live_cache_db_path(), timeout=3.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=3000")
+    return conn
 
 UA_BROWSER = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -101,21 +121,59 @@ def clean_team_search_query(team_name):
 
 
 def _ensure_cache_table():
+    conn = None
     try:
-        conn = get_conn()
-        c = conn.cursor()
-        c.execute("""CREATE TABLE IF NOT EXISTS live_api_cache (
-            cache_key TEXT PRIMARY KEY,
-            payload_json TEXT,
-            fetched_ts REAL
-        )""")
-        conn.commit()
-        conn.close()
+        with _CACHE_DB_LOCK:
+            conn = _open_cache_conn()
+            conn.execute("""CREATE TABLE IF NOT EXISTS live_api_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload_json TEXT,
+                fetched_ts REAL
+            )""")
+            conn.commit()
     except Exception:
-        pass
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 _ensure_cache_table()
+
+
+def clear_live_cache_prefix(prefix: str):
+    """Belirli önekli geçici önbellek anahtarlarını bellekten ve izole cache DB'den siler."""
+    try:
+        with _CACHE_LOCK:
+            for k in [kk for kk in list(_MEM_CACHE.keys()) if str(kk).startswith(prefix)]:
+                _MEM_CACHE.pop(k, None)
+    except Exception:
+        pass
+    conn = None
+    try:
+        with _CACHE_DB_LOCK:
+            conn = _open_cache_conn()
+            conn.execute("DELETE FROM live_api_cache WHERE cache_key LIKE ?", (f"{prefix}%",))
+            conn.commit()
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _cache_get(key, max_age=CACHE_TTL_SECONDS):
@@ -124,15 +182,10 @@ def _cache_get(key, max_age=CACHE_TTL_SECONDS):
         item = _MEM_CACHE.get(key)
         if item and (now - item[0]) < max_age:
             return item[1]
+    conn = None
     try:
-        import sqlite3 as _sq_c
-        from database import DB_PATH as _DBP_C
-        conn = _sq_c.connect(_DBP_C, timeout=1.5)
-        conn.execute("PRAGMA busy_timeout=1500")
-        c = conn.cursor()
-        c.execute("SELECT payload_json, fetched_ts FROM live_api_cache WHERE cache_key=?", (key,))
-        row = c.fetchone()
-        conn.close()
+        conn = _open_cache_conn()
+        row = conn.execute("SELECT payload_json, fetched_ts FROM live_api_cache WHERE cache_key=?", (key,)).fetchone()
         if row and (now - float(row[1] or 0)) < max_age:
             val = json.loads(row[0])
             with _CACHE_LOCK:
@@ -140,6 +193,12 @@ def _cache_get(key, max_age=CACHE_TTL_SECONDS):
             return val
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return None
 
 
@@ -147,21 +206,28 @@ def _cache_set(key, val):
     now = time.time()
     with _CACHE_LOCK:
         _MEM_CACHE[key] = (now, val)
+    conn = None
     try:
-        import sqlite3 as _sq_c
-        from database import DB_PATH as _DBP_C
         raw = json.dumps(val, ensure_ascii=False)
-        conn = _sq_c.connect(_DBP_C, timeout=1.5)
-        conn.execute("PRAGMA busy_timeout=1500")
-        c = conn.cursor()
-        c.execute(
-            "INSERT OR REPLACE INTO live_api_cache (cache_key, payload_json, fetched_ts) VALUES (?, ?, ?)",
-            (key, raw, now)
-        )
-        conn.commit()
-        conn.close()
+        with _CACHE_DB_LOCK:
+            conn = _open_cache_conn()
+            conn.execute(
+                "INSERT OR REPLACE INTO live_api_cache (cache_key, payload_json, fetched_ts) VALUES (?, ?, ?)",
+                (key, raw, now)
+            )
+            conn.commit()
     except Exception:
-        pass
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def http_get_text(url, timeout=10, extra_headers=None):
