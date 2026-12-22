@@ -383,6 +383,24 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
     if conn is None:
         conn = get_conn()
         close_after = True
+    try:
+        return _import_cloud_brain_bundle_locked(conn, close_after, tables, payload, schema_ver, exp_at, exp_norm)
+    except Exception:
+        if close_after:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if close_after:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _import_cloud_brain_bundle_locked(conn, close_after, tables, payload, schema_ver, exp_at, exp_norm) -> dict:
     c = conn.cursor()
 
     merged_counts = {}
@@ -693,7 +711,10 @@ def import_cloud_brain_bundle(gz_bytes_or_path, conn=None) -> dict:
 
     if close_after:
         conn.commit()
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     try:
         from learning_engine import invalidate_sim_report_cache, refresh_learning_snapshot
