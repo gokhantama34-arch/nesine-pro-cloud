@@ -436,15 +436,40 @@ def classify_mined_item(title: str, summary: str, body: str, channel: str, sport
 
 def _fetch_rss_or_atom(url: str, timeout: int = 6) -> list:
     req = urllib.request.Request(url, headers=_HEADERS)
+    raw = ""
     if "news.google.com" in url:
         with _GNEWS_SEM:
             time.sleep(0.20)
             with _OPENER.open(req, timeout=timeout) as r:
                 raw = r.read(1600000).decode("utf-8", errors="ignore")
     else:
-        with _OPENER.open(req, timeout=timeout) as r:
-            raw = r.read(1800000).decode("utf-8", errors="ignore")
-    xml_txt = _CTRL_RE.sub("", raw)
+        # v41.0: YouTube Atom (HTTP 503/429 anlık hız sınırı) için 1 kez kısa beklemeli yeniden deneme
+        last_err = None
+        for attempt in range(2):
+            try:
+                with _OPENER.open(req, timeout=timeout) as r:
+                    raw = r.read(1800000).decode("utf-8", errors="ignore")
+                last_err = None
+                break
+            except urllib.error.HTTPError as he:
+                last_err = he
+                if he.code in (429, 502, 503, 504) and attempt == 0:
+                    time.sleep(0.9)
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
+    # v41.0: Eurohoops vb. RSS kaynaklarının başındaki boş satır/BOM (line 2 col 0 <?xml>) hatasını temizle!
+    xml_txt = _CTRL_RE.sub("", raw).lstrip("\ufeff \t\r\n")
+    _xml_start = xml_txt.find("<?xml")
+    if _xml_start > 0 and _xml_start < 512:
+        xml_txt = xml_txt[_xml_start:]
+    elif _xml_start < 0:
+        for _tag in ("<rss", "<feed", "<rdf:RDF"):
+            _idx = xml_txt.find(_tag)
+            if 0 < _idx < 512:
+                xml_txt = xml_txt[_idx:]
+                break
     try:
         root = ET.fromstring(xml_txt)
     except ET.ParseError:
