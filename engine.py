@@ -3520,23 +3520,23 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
     k1_min_edge_pp = -2.5
 
     SAFE_PICK_MIN_P_TRUE = {
-        "ÇŞ 1X": 71.0,
-        "3.5 Alt": 73.0,
-        "ÇŞ X2": 70.0,
-        "MS 1": 60.0,
-        "MS 2": 58.0,
-        "2.5 Üst": 58.0,
-        "2.5 Alt": 58.0,
-        "KG Var": 58.0,
+        "ÇŞ 1X": 72.0,
+        "3.5 Alt": 74.0,
+        "ÇŞ X2": 71.0,
+        "MS 1": 62.0,
+        "MS 2": 65.0,
+        "2.5 Üst": 63.0,
+        "2.5 Alt": 61.0,
+        "KG Var": 64.0,
     }
     SAFE_PRIORITY_MARKETS = tuple(SAFE_PICK_MIN_P_TRUE.keys())
 
-    def _safe_market_min_p(mkt_name: str, base_floor: float = 58.0) -> float:
+    def _safe_market_min_p(mkt_name: str, base_floor: float = 61.0) -> float:
         return max(float(base_floor), float(SAFE_PICK_MIN_P_TRUE.get(str(mkt_name or ""), base_floor)))
 
     def _safe_market_min_odd(mkt_name: str) -> float:
         m_s = str(mkt_name or "")
-        return {"ÇŞ 1X": 1.24, "ÇŞ X2": 1.22, "3.5 Alt": 1.26, "MS 1": 1.32, "MS 2": 1.28, "2.5 Üst": 1.28, "2.5 Alt": 1.28, "KG Var": 1.28, "KG Yok": 1.32}.get(m_s, 1.28)
+        return {"ÇŞ 1X": 1.20, "ÇŞ X2": 1.20, "3.5 Alt": 1.26, "MS 1": 1.32, "MS 2": 1.28, "2.5 Üst": 1.28, "2.5 Alt": 1.28, "KG Var": 1.34, "KG Yok": 1.42}.get(m_s, 1.28)
 
     banko_pool = []
     for m in qualified:
@@ -5956,9 +5956,8 @@ def simulate_match_engine(payload):
             "MS 1": mc_home_pct, "MS X": mc_draw_pct, "MS 2": mc_away_pct,
             "ÇŞ 1X": round(mc_home_pct + mc_draw_pct, 1),
             "ÇŞ X2": round(mc_away_pct + mc_draw_pct, 1),
-            "1.5 Üst": sim_mc.get("over15_pct", 74.0),
             "2.5 Üst": mc_over25_pct,
-            "3.5 Alt": mc_under35_pct,
+            "2.5 Alt": round(max(0.5, 100.0 - mc_over25_pct), 1),
             "KG Var": mc_btts_pct,
         },
         is_cup=is_cup_sim,
