@@ -3520,12 +3520,12 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
     k1_min_edge_pp = -2.5
 
     SAFE_PICK_MIN_P_TRUE = {
-        "ÇŞ 1X": 72.0,
+        "ÇŞ 1X": 71.0,
         "3.5 Alt": 74.0,
-        "ÇŞ X2": 71.0,
+        "ÇŞ X2": 70.0,
         "MS 1": 62.0,
-        "MS 2": 65.0,
-        "2.5 Üst": 63.0,
+        "MS 2": 64.0,
+        "2.5 Üst": 61.0,
         "2.5 Alt": 61.0,
         "KG Var": 64.0,
     }
