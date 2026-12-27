@@ -4348,15 +4348,18 @@ def get_simulation_calibration_report(force_refresh: bool = False):
     c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='PENDING' AND source_type='FULL_BULLETIN'")
     cal_dict["pending_full_bulletin"] = c.fetchone()[0] or 0
 
-    # Tüm doğrulanmış bülten + simülasyon karnesi (v40.0: PAS GEÇ ayrı raporlanır, oynanan karar isabetini yapay düşürmez!)
+    # Tüm doğrulanmış bülten + simülasyon karnesi (v41.0: PAS GEÇ hem sim_verdict hem analysis_pred & elite paydasından çıkarılır!)
     c.execute("""SELECT
         COUNT(*) as tot,
         SUM(CASE WHEN UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%' THEN 1 ELSE 0 END) as played_tot,
         SUM(CASE WHEN verdict_won=1 AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%' THEN 1 ELSE 0 END) as v_w,
-        SUM(CASE WHEN analysis_pred IS NOT NULL AND analysis_pred != '' THEN 1 ELSE 0 END) as an_tot,
-        SUM(CASE WHEN analysis_pred IS NOT NULL AND analysis_pred != '' AND analysis_won=1 THEN 1 ELSE 0 END) as an_w,
-        SUM(CASE WHEN is_elite=1 AND analysis_pred IS NOT NULL AND analysis_pred != '' THEN 1 ELSE 0 END) as el_tot,
-        SUM(CASE WHEN is_elite=1 AND analysis_pred IS NOT NULL AND analysis_pred != '' AND analysis_won=1 THEN 1 ELSE 0 END) as el_w,
+        SUM(CASE WHEN analysis_pred IS NOT NULL AND analysis_pred != '' AND UPPER(analysis_pred) NOT LIKE '%PAS GEÇ%' AND UPPER(analysis_pred) NOT LIKE '%PAS GEC%' THEN 1 ELSE 0 END) as an_tot,
+        SUM(CASE WHEN analysis_pred IS NOT NULL AND analysis_pred != '' AND UPPER(analysis_pred) NOT LIKE '%PAS GEÇ%' AND UPPER(analysis_pred) NOT LIKE '%PAS GEC%' AND analysis_won=1 THEN 1 ELSE 0 END) as an_w,
+        SUM(CASE WHEN analysis_pred IS NOT NULL AND (UPPER(analysis_pred) LIKE '%PAS GEÇ%' OR UPPER(analysis_pred) LIKE '%PAS GEC%') THEN 1 ELSE 0 END) as an_pass,
+        SUM(CASE WHEN is_elite=1 AND analysis_pred IS NOT NULL AND analysis_pred != '' AND UPPER(analysis_pred) NOT LIKE '%PAS GEÇ%' AND UPPER(analysis_pred) NOT LIKE '%PAS GEC%' THEN 1 ELSE 0 END) as el_tot,
+        SUM(CASE WHEN is_elite=1 AND analysis_pred IS NOT NULL AND analysis_pred != '' AND UPPER(analysis_pred) NOT LIKE '%PAS GEÇ%' AND UPPER(analysis_pred) NOT LIKE '%PAS GEC%' AND analysis_won=1 THEN 1 ELSE 0 END) as el_w,
+        SUM(CASE WHEN is_elite=1 AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%' THEN 1 ELSE 0 END) as el_sim_tot,
+        SUM(CASE WHEN is_elite=1 AND verdict_won=1 AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%' THEN 1 ELSE 0 END) as el_sim_w,
         SUM(CASE WHEN side_correct=1 THEN 1 ELSE 0 END) as s_w,
         SUM(CASE WHEN ou25_correct=1 THEN 1 ELSE 0 END) as ou_w,
         SUM(CASE WHEN btts_correct=1 THEN 1 ELSE 0 END) as bt_w,
@@ -4370,7 +4373,9 @@ def get_simulation_calibration_report(force_refresh: bool = False):
     played_v = int(fb.get("played_tot") or 0)
     pas_gec_v = max(0, tot_v - played_v)
     an_tot = int(fb.get("an_tot") or 0)
+    an_pass = int(fb.get("an_pass") or 0)
     el_tot = int(fb.get("el_tot") or 0)
+    el_sim_tot = int(fb.get("el_sim_tot") or 0)
     ht_tot = int(fb.get("ht_tot") or 0)
 
     full_bulletin_stats = {
@@ -4380,7 +4385,10 @@ def get_simulation_calibration_report(force_refresh: bool = False):
         "pending_total": cal_dict["pending_simulations"],
         "pending_full_bulletin": cal_dict["pending_full_bulletin"],
         "verdict_acc_pct": round((fb.get("v_w") or 0) / played_v * 100.0, 1) if played_v else 0.0,
+        "elite_sim_sample": el_sim_tot,
+        "elite_sim_acc_pct": round((fb.get("el_sim_w") or 0) / el_sim_tot * 100.0, 1) if el_sim_tot else 0.0,
         "analysis_sample": an_tot,
+        "analysis_pas_gec_count": an_pass,
         "analysis_acc_pct": round((fb.get("an_w") or 0) / an_tot * 100.0, 1) if an_tot else 0.0,
         "elite_sample": el_tot,
         "elite_analysis_acc_pct": round((fb.get("el_w") or 0) / el_tot * 100.0, 1) if el_tot else 0.0,
