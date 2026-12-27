@@ -263,9 +263,11 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
     except Exception:
         pass
 
-    # Özet dashboard & öğrenme metriklerini oku
+    # Özet dashboard & öğrenme metriklerini oku (v41.0: PAS GEÇ oynanan paydadan çıkarılır -> PC Dashboard ile %100 birebir!)
     ver_tot = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
-    ver_won = int((c.execute("SELECT SUM(CASE WHEN verdict_won=1 THEN 1 ELSE 0 END) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
+    ver_played = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%'").fetchone() or [0])[0] or 0)
+    ver_won = int((c.execute("SELECT SUM(CASE WHEN verdict_won=1 THEN 1 ELSE 0 END) FROM simulation_logs WHERE status='VERIFIED' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%'").fetchone() or [0])[0] or 0)
+    ver_pas_gec = max(0, ver_tot - ver_played)
     pend_tot = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='PENDING'").fetchone() or [0])[0] or 0)
     em_blk = int((c.execute("SELECT COUNT(*) FROM error_memory_stats WHERE is_blocked=1").fetchone() or [0])[0] or 0)
     aut_tot = int((c.execute("SELECT COUNT(*) FROM sim_autopsy_log").fetchone() or [0])[0] or 0)
@@ -303,8 +305,10 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
         "exported_at_utc": exported_at,
         "metrics": {
             "verified_sims": ver_tot,
+            "played_sims": ver_played,
+            "pas_gec_sims": ver_pas_gec,
             "pending_sims": pend_tot,
-            "verdict_acc_pct": round(ver_won / ver_tot * 100.0, 1) if ver_tot else 0.0,
+            "verdict_acc_pct": round(ver_won / ver_played * 100.0, 1) if ver_played else 0.0,
             "error_memory_blocks": em_blk,
             "total_autopsies": aut_tot,
             "active_patterns": pat_act,
