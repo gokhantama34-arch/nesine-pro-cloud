@@ -2910,14 +2910,14 @@ def quant_evaluate_match(
     viable_main = [
         c for c in clean_cands
         if (
-            (c["market"] == "ÇŞ 1X" and 1.20 <= c["odd"] <= 2.15 and c["p_true"] >= 72.0)
-            or (c["market"] == "ÇŞ X2" and 1.20 <= c["odd"] <= 2.15 and c["p_true"] >= 71.0)
+            (c["market"] == "ÇŞ 1X" and 1.20 <= c["odd"] <= 2.15 and c["p_true"] >= 71.0)
+            or (c["market"] == "ÇŞ X2" and 1.20 <= c["odd"] <= 2.15 and c["p_true"] >= 70.0)
             or (c["market"] == "3.5 Alt" and 1.26 <= c["odd"] <= 2.10 and c["p_true"] >= 74.0)
-            or (c["market"] == "2.5 Üst" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 63.0 and _lam_sum_v41 >= 2.95)
+            or (c["market"] == "2.5 Üst" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 61.0 and _lam_sum_v41 >= 2.90)
             or (c["market"] == "2.5 Alt" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 61.0 and _lam_sum_v41 <= 2.32)
             or (c["market"] == "KG Var" and 1.34 <= c["odd"] <= 2.30 and c["p_true"] >= 64.0 and final_lh >= 1.18 and final_la >= 1.08)
             or (c["market"] == "KG Yok" and 1.42 <= c["odd"] <= 2.35 and c["p_true"] >= 68.0 and _lam_min_v41 <= 0.72 and _lam_sum_v41 <= 2.40)
-            or (c["market"] == "MS 2" and 1.28 <= c["odd"] <= 2.35 and c["p_true"] >= 66.0 and variance_profile["variance_index"] < 65.0)
+            or (c["market"] == "MS 2" and 1.28 <= c["odd"] <= 2.35 and c["p_true"] >= 64.0 and variance_profile["variance_index"] < 66.0)
             or (c["market"] == "MS 1" and 1.32 <= c["odd"] <= 2.15 and c["p_true"] >= 62.0 and variance_profile["variance_index"] < 68.0)
         )
     ]
@@ -2925,13 +2925,17 @@ def quant_evaluate_match(
     is_unpredictable = False
     pass_reason = ""
     ent_pct_val = round(entropy_norm * 100.0, 1)
+    # v41.0: 1X2 entropisi yüksekken (denk güçler) taraf bahsi bloklanır ama net gol pazarı (2.5 Alt/Üst >= %62) engellenmez!
     high_entropy_block = (ent_pct_val >= 95.0 and max(cal_p1, cal_px, cal_p2) < 0.48) and not any(
-        c["p_true"] >= 65.0 and c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var") for c in viable_main
+        (c["market"] in ("2.5 Üst", "2.5 Alt") and c["p_true"] >= 62.0)
+        or (c["market"] == "KG Var" and c["p_true"] >= 65.0)
+        or (c["market"] in ("ÇŞ 1X", "ÇŞ X2") and c["p_true"] >= 71.0)
+        for c in viable_main
     )
     if high_entropy_block:
         is_unpredictable = True
         pass_reason = f"Yüksek Entropi (%{ent_pct_val}): 3 ihtimal birbirine çok yakın -> Pas Geç"
-    elif variance_profile["is_unpredictable"] and not any(c["p_true"] >= 69.0 and c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var", "ÇŞ 1X", "ÇŞ X2") for c in viable_main):
+    elif variance_profile["is_unpredictable"] and not any(c["p_true"] >= 68.0 and c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var", "ÇŞ 1X", "ÇŞ X2") for c in viable_main):
         is_unpredictable = True
         pass_reason = f"Yüksek Sürpriz Varyansı (%{variance_profile['variance_index']:.0f}): " + (", ".join(variance_profile["flags"][:2]) or "Dengesiz/kaotik maç")
     elif not viable_main:
@@ -2960,12 +2964,12 @@ def quant_evaluate_match(
 
     # B) v41.0 Pazar Bazlı safe_pick Seçimi (1.5 Üst & zayıf KG Yok KESİN YASAK! Gerçek oynanabilir Nesine oranları):
     SAFE_PICK_MIN_P_TRUE = {
-        "ÇŞ 1X": 72.0,
+        "ÇŞ 1X": 71.0,
         "3.5 Alt": 74.0,
-        "ÇŞ X2": 71.0,
+        "ÇŞ X2": 70.0,
         "MS 1": 62.0,
-        "MS 2": 65.0,
-        "2.5 Üst": 63.0,
+        "MS 2": 64.0,
+        "2.5 Üst": 61.0,
         "2.5 Alt": 61.0,
         "KG Var": 64.0,
     }
