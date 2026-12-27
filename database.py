@@ -10,7 +10,7 @@ DB_PATH = os.environ.get("NESINE_DB_PATH") or os.path.join(WORKSPACE_DIR, "match
 HOME_DB_PATH = os.path.join(USER_HOME, "match_history.db")
 OBSIDIAN_MAIN_DIR = os.environ.get("NESINE_REPORTS_DIR") or os.path.join(USER_HOME, "Desktop", "Bytama", "Mac_Analizleri")
 
-REEF_VERSION = "Reef Harness v40.0 Süper Zeka Doğrulama + Gerçek Sistem + Basketbol Otopsi + 5+/6+ Gol — PC=Telefon=Bulut"
+REEF_VERSION = "Reef Harness v41.0 Kalibreli Düşünce Yapısı + Deplasman/KG Kalkanı + Veri Ağı + 5+/6+ Gol — PC=Telefon=Bulut"
 
 _INITIALIZED_DB_PATHS = set()
 _INIT_LOCK = threading.Lock()
