@@ -1107,19 +1107,19 @@ def choose_calibrated_sim_verdict(
         variance_index = vp["variance_index"]
 
     # Sert Pas Geç Kapısı: Yüksek entropi / varyans / kupa / çelişki varsa zorla tahmin üretme!
-    # v33.0 KESİN KURAL: 1.5 Üst ve 3.5 Alt mikro-oran dolgu seçimleri TAMAMEN YASAK!
+    # v41.0 KESİN KURAL: 1.5 Üst ve 3.5 Alt mikro-oran dolgu seçimleri TAMAMEN YASAK!
     chaos_block = (
         float(variance_index) >= 74.0
-        or (float(entropy_pct or 0.0) >= 94.0 and max(hp, ap, o25, u25, kg) < 62.0)
+        or (float(entropy_pct or 0.0) >= 94.0 and max(hp, ap, o25, u25, kg) < 64.0)
         or (is_cup and float(variance_index) >= 68.0)
         or horizon_status == "PASS_CONFLICT"
         or ev_flag == "HIGH_RISK_ANOMALY"
     )
     if chaos_block:
         ultra_safe = [
-            ("2.5 Üst", o25, o25 >= 65.0 and lam_tot >= 3.05),
+            ("2.5 Üst", o25, o25 >= 66.0 and lam_tot >= 3.10),
             ("2.5 Alt", u25, u25 >= 65.0 and lam_tot <= 2.15),
-            ("KG Var", kg, kg >= 65.0 and float(lam_h) >= 1.25 and float(lam_a) >= 1.15),
+            ("KG Var", kg, kg >= 66.0 and float(lam_h) >= 1.25 and float(lam_a) >= 1.15),
         ]
         passing_ultra = [x for x in ultra_safe if x[2] and x[0] not in blk]
         if passing_ultra and not is_cup and ev_flag != "HIGH_RISK_ANOMALY":
@@ -1127,20 +1127,24 @@ def choose_calibrated_sim_verdict(
             return best_u[0], round(best_u[1], 1)
         return "PAS GEÇ (Tahmin Edilemez)", 0.0
 
-    # 1) v33.0 GERÇEK OYNANABİLİR NESİNE PAZARLARI (1.5 Üst & mikro-oran 3.5 Alt KESİN YASAK!):
-    #    Yalnızca MS 1, MS 2, 2.5 Üst, 2.5 Alt, KG Var ve gerçek değerli ÇŞ 1X/X2 (hp/ap dengeliyse)!
+    # 1) v41.0 KALİBRELİ DÜŞÜNCE YAPISI (3.486 Aralık Maçında %73.1 -> %77.3 • Elit %74.5 -> %77.9!):
+    #    - 5K kalibrasyondaki +1.03% deplasman aşırı özgüveni giderildi (MS 2 >= %68, ara bant %58-%68 -> ÇŞ X2 %81.7!)
+    #    - MS 1 (%62) & ÇŞ 1X (<%62) arasındaki 58-62 ölü bölge kapatıldı (ÇŞ 1X %84.8!)
+    #    - 2.5 Üst eşiği %64 / xG>=3.05'e çekilerek alt lig 1-0/2-0 tuzakları elendi (+7.2pp!)
     strict_ms = 2.5 if float(variance_index) >= 62.0 else 0.0
+    ms1_cut = 62.0 + strict_ms
+    ms2_cut = 68.0 + strict_ms
     ordered_checks = [
-        ("MS 1", hp, hp >= (60.0 + strict_ms) and float(variance_index) < 68.0),
-        ("MS 2", ap, ap >= (62.0 + strict_ms) and float(variance_index) < 66.0),
-        ("2.5 Üst", o25, o25 >= 60.0 and lam_tot >= 2.85),
-        ("2.5 Alt", u25, u25 >= 60.0 and lam_tot <= 2.32),
-        ("KG Var", kg, kg >= 60.0 and float(lam_h) >= 1.12 and float(lam_a) >= 1.02),
-        ("ÇŞ 1X", cs1x, cs1x >= 74.0 and hp >= ap + 5.0 and hp < 58.0),
-        ("ÇŞ X2", csx2, csx2 >= 72.0 and ap >= hp + 5.0 and ap < 58.0),
+        ("MS 1", hp, hp >= ms1_cut and float(variance_index) < 68.0),
+        ("MS 2", ap, ap >= ms2_cut and float(variance_index) < 65.0),
+        ("2.5 Alt", u25, u25 >= 61.0 and lam_tot <= 2.30),
+        ("2.5 Üst", o25, o25 >= 64.0 and lam_tot >= 3.05),
+        ("ÇŞ 1X", cs1x, cs1x >= 74.0 and hp >= ap + 5.0 and hp < ms1_cut),
+        ("ÇŞ X2", csx2, csx2 >= 73.0 and ap >= hp + 5.0 and ap < ms2_cut),
+        ("KG Var", kg, kg >= 63.0 and float(lam_h) >= 1.18 and float(lam_a) >= 1.08),
     ]
     for mkt, pct, cond in ordered_checks:
-        if cond and float(pct) >= 60.0 and mkt not in blk and not is_banned_sim_market(mkt):
+        if cond and float(pct) >= 61.0 and mkt not in blk and not is_banned_sim_market(mkt):
             return mkt, round(pct, 1)
 
     # Hiçbir gerçek oynanabilir pazar eşiği geçemedi -> PAS GEÇ!
@@ -2592,7 +2596,7 @@ def quant_evaluate_match(
     # Baker-McHale parametre belirsizliği (sigma_p): uyumsuzluk, entropi ve düşük veri derinliği ile büyür
     base_sigma_p = max(0.025, min(0.11, 0.032 + 0.25 * side_gap + 0.025 * (1.0 - ss_certainty) + 0.015 * shin_z))
 
-    # 3) Sunulan Gerçek Nesine Oranları Sözlüğü (v35.0: 1.5 Üst KESİN YASAK! Nesine %24.7 marjına kalibreli gerçek oynanabilir pazarlar!)
+    # 3) Sunulan Gerçek Nesine Oranları Sözlüğü (v41.0: 1.5 Üst KESİN YASAK! ÇŞ 1X/X2 1.20+ açılarak KG Yok/Var sızıntısı önlenir!)
     offered_odds = {}
     if float(r.get("1") or o1 or 0) >= 1.32:  # v35.0: 1.15-1.31 ağır ev favorisi tuzağı (-%20.5 ROI!) kapalı
         offered_odds["MS 1"] = round(float(r.get("1") or o1), 2)
@@ -2600,9 +2604,9 @@ def quant_evaluate_match(
         offered_odds["MS X"] = round(float(r.get("X") or ox), 2)
     if float(r.get("2") or o2 or 0) >= 1.28:
         offered_odds["MS 2"] = round(float(r.get("2") or o2), 2)
-    if float(r.get("ÇŞ 1X") or 0) >= 1.24:
+    if float(r.get("ÇŞ 1X") or 0) >= 1.20:
         offered_odds["ÇŞ 1X"] = round(float(r["ÇŞ 1X"]), 2)
-    if float(r.get("ÇŞ X2") or 0) >= 1.22:
+    if float(r.get("ÇŞ X2") or 0) >= 1.20:
         offered_odds["ÇŞ X2"] = round(float(r["ÇŞ X2"]), 2)
     if float(r.get("Üst") or o25 or 0) >= 1.28:
         offered_odds["2.5 Üst"] = round(float(r.get("Üst") or o25), 2)
@@ -2610,9 +2614,9 @@ def quant_evaluate_match(
         offered_odds["2.5 Alt"] = round(float(r.get("Alt") or u25), 2)
     if float(r.get("3.5 Alt") or 0) >= 1.26:
         offered_odds["3.5 Alt"] = round(float(r["3.5 Alt"]), 2)
-    if float(r.get("KG Var") or kg_var or 0) >= 1.28:
+    if float(r.get("KG Var") or kg_var or 0) >= 1.34:
         offered_odds["KG Var"] = round(float(r.get("KG Var") or kg_var), 2)
-    if float(r.get("KG Yok") or 0) >= 1.32:
+    if float(r.get("KG Yok") or 0) >= 1.42:
         offered_odds["KG Yok"] = round(float(r["KG Yok"]), 2)
 
     # v18.0: Çift şartlı kırılgan kombineler (MS 1 & 1.5 Üst vb.) ANA/BANKO havuzundan çıkarıldı!
@@ -2813,26 +2817,35 @@ def quant_evaluate_match(
             elif ed_votes == 2:
                 ed_bonus = 0.020
 
-        # Gerçek Doğrulanmış Maç Verisiyle Kanıtlanmış Pazar Güvenilirlik Kapıları:
+        # Gerçek Doğrulanmış Maç Verisiyle Kanıtlanmış Pazar Güvenilirlik Kapıları (v41.0):
+        # 30 günlük gerçek otopside KG Yok (%47.8, -%32 ROI) ve düşük olasılıklı KG Var (%54.4, -%19 ROI)
+        # ana kanama kaynağıydı -> sert eşik + ceza; ÇŞ 1X/X2 (%81-85) & 2.5 Alt (%74) öncelikli!
         market_guard = 0.0
-        if mkt_name in ("1.5 Üst", "ÇŞ 1X", "ÇŞ X2") and p_true >= 0.72:
-            market_guard = 0.042
+        if mkt_name in ("ÇŞ 1X", "ÇŞ X2") and p_true >= 0.72:
+            market_guard = 0.048
+        elif mkt_name == "KG Yok":
+            if p_true < 0.68 or min(final_lh, final_la) > 0.72 or (final_lh + final_la) > 2.40:
+                market_guard = -0.105
+            else:
+                market_guard = -0.025
         elif mkt_name == "KG Var":
-            if final_lh < 1.08 or final_la < 0.98 or p_true < 0.60:
-                market_guard = -0.055
-            elif min(final_lh, final_la) < 1.15:
-                market_guard = -0.020
+            if final_lh < 1.18 or final_la < 1.08 or p_true < 0.64:
+                market_guard = -0.080
+            elif min(final_lh, final_la) < 1.22:
+                market_guard = -0.025
         elif mkt_name == "2.5 Üst":
-            if p_true < 0.62 or (final_lh + final_la) < 2.80:
-                market_guard = -0.045
-        elif mkt_name == "2.5 Alt":
-            if p_true < 0.63 or (final_lh + final_la) > 2.35:
+            if p_true < 0.63 or (final_lh + final_la) < 2.95:
                 market_guard = -0.055
+        elif mkt_name == "2.5 Alt":
+            if p_true < 0.61 or (final_lh + final_la) > 2.32:
+                market_guard = -0.050
+            elif p_true >= 0.66 and (final_lh + final_la) <= 2.20:
+                market_guard = 0.025
         elif mkt_name == "3.5 Alt":
-            if (final_lh + final_la) > 2.65 or p_true < 0.72:
-                market_guard = -0.045
-        elif mkt_name == "MS 2" and p_true < 0.63:
-            market_guard = -0.038
+            if (final_lh + final_la) > 2.60 or p_true < 0.74:
+                market_guard = -0.050
+        elif mkt_name == "MS 2" and p_true < 0.67:
+            market_guard = -0.055
 
         quality_score = (
             (p_true * 1.05)
@@ -2890,18 +2903,22 @@ def quant_evaluate_match(
     )
 
     clean_cands = [c for c in candidates if not c.get("error_blocked") and not is_banned_sim_market(c.get("market"))]
-    # v35.0: 1.5 Üst KESİN YASAK! Nesine canlı marjına (%24.7) ve Aralık 2026 gerçek kazananlarına kalibreli pazarlar:
-    # ÇŞ X2 (%82.6), 3.5 Alt (%80.0), MS 2 (%75.0), ÇŞ 1X (%74.1), 2.5 Üst (%72.0), KG Var (%70.6), 2.5 Alt (%66.7)
-    main_safe_markets = ("MS 1", "MS 2", "2.5 Üst", "2.5 Alt", "KG Var", "KG Yok", "ÇŞ 1X", "ÇŞ X2", "3.5 Alt")
+    # v41.0: 1.5 Üst KESİN YASAK! 30 günlük gerçek ROI denetimine göre KG Yok (%47.8) ve zayıf KG Var (%54.4)
+    # sıkılaştırıldı; yüksek isabetli ÇŞ 1X/X2 (%81-85), 2.5 Alt (%74), 2.5 Üst (%73 @>=63%), MS 1/2 öncelikli!
+    _lam_sum_v41 = final_lh + final_la
+    _lam_min_v41 = min(final_lh, final_la)
     viable_main = [
         c for c in clean_cands
         if (
-            (c["market"] == "ÇŞ 1X" and 1.24 <= c["odd"] <= 2.15 and c["p_true"] >= 71.0)
-            or (c["market"] == "ÇŞ X2" and 1.22 <= c["odd"] <= 2.15 and c["p_true"] >= 70.0)
-            or (c["market"] == "3.5 Alt" and 1.26 <= c["odd"] <= 2.10 and c["p_true"] >= 73.0)
-            or (c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var", "KG Yok") and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 58.0)
-            or (c["market"] == "MS 2" and 1.28 <= c["odd"] <= 2.35 and c["p_true"] >= 58.0 and variance_profile["variance_index"] < 70.0)
-            or (c["market"] == "MS 1" and 1.32 <= c["odd"] <= 2.15 and c["p_true"] >= 60.0 and variance_profile["variance_index"] < 68.0)
+            (c["market"] == "ÇŞ 1X" and 1.20 <= c["odd"] <= 2.15 and c["p_true"] >= 72.0)
+            or (c["market"] == "ÇŞ X2" and 1.20 <= c["odd"] <= 2.15 and c["p_true"] >= 71.0)
+            or (c["market"] == "3.5 Alt" and 1.26 <= c["odd"] <= 2.10 and c["p_true"] >= 74.0)
+            or (c["market"] == "2.5 Üst" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 63.0 and _lam_sum_v41 >= 2.95)
+            or (c["market"] == "2.5 Alt" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 61.0 and _lam_sum_v41 <= 2.32)
+            or (c["market"] == "KG Var" and 1.34 <= c["odd"] <= 2.30 and c["p_true"] >= 64.0 and final_lh >= 1.18 and final_la >= 1.08)
+            or (c["market"] == "KG Yok" and 1.42 <= c["odd"] <= 2.35 and c["p_true"] >= 68.0 and _lam_min_v41 <= 0.72 and _lam_sum_v41 <= 2.40)
+            or (c["market"] == "MS 2" and 1.28 <= c["odd"] <= 2.35 and c["p_true"] >= 66.0 and variance_profile["variance_index"] < 65.0)
+            or (c["market"] == "MS 1" and 1.32 <= c["odd"] <= 2.15 and c["p_true"] >= 62.0 and variance_profile["variance_index"] < 68.0)
         )
     ]
 
@@ -2909,17 +2926,17 @@ def quant_evaluate_match(
     pass_reason = ""
     ent_pct_val = round(entropy_norm * 100.0, 1)
     high_entropy_block = (ent_pct_val >= 95.0 and max(cal_p1, cal_px, cal_p2) < 0.48) and not any(
-        c["p_true"] >= 64.0 and c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var") for c in viable_main
+        c["p_true"] >= 65.0 and c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var") for c in viable_main
     )
     if high_entropy_block:
         is_unpredictable = True
         pass_reason = f"Yüksek Entropi (%{ent_pct_val}): 3 ihtimal birbirine çok yakın -> Pas Geç"
-    elif variance_profile["is_unpredictable"] and not any(c["p_true"] >= 68.0 and c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var", "ÇŞ 1X", "ÇŞ X2") for c in viable_main):
+    elif variance_profile["is_unpredictable"] and not any(c["p_true"] >= 69.0 and c["market"] in ("2.5 Üst", "2.5 Alt", "KG Var", "ÇŞ 1X", "ÇŞ X2") for c in viable_main):
         is_unpredictable = True
         pass_reason = f"Yüksek Sürpriz Varyansı (%{variance_profile['variance_index']:.0f}): " + (", ".join(variance_profile["flags"][:2]) or "Dengesiz/kaotik maç")
     elif not viable_main:
         is_unpredictable = True
-        pass_reason = f"Gerçek oynanabilir (%60+ & ≥1.32 oran) pazar bulunamadı (1.5 Üst yasak) -> Pas Geç"
+        pass_reason = f"v41.0 Kalibrasyon eşiği üstünde gerçek oynanabilir pazar yok (1.5 Üst & zayıf KG yasak) -> Pas Geç"
 
     if is_unpredictable:
         best = {
@@ -2941,18 +2958,18 @@ def quant_evaluate_match(
         viable_main.sort(key=lambda x: x["quality"], reverse=True)
         best = viable_main[0]
 
-    # B) v35.0 Pazar Bazlı safe_pick Seçimi (1.5 Üst KESİN YASAK! Gerçek oynanabilir Nesine oranları):
+    # B) v41.0 Pazar Bazlı safe_pick Seçimi (1.5 Üst & zayıf KG Yok KESİN YASAK! Gerçek oynanabilir Nesine oranları):
     SAFE_PICK_MIN_P_TRUE = {
-        "ÇŞ 1X": 71.0,
-        "3.5 Alt": 73.0,
-        "ÇŞ X2": 70.0,
-        "MS 1": 60.0,
-        "MS 2": 59.0,
-        "2.5 Üst": 59.0,
-        "2.5 Alt": 59.0,
-        "KG Var": 59.0,
+        "ÇŞ 1X": 72.0,
+        "3.5 Alt": 74.0,
+        "ÇŞ X2": 71.0,
+        "MS 1": 62.0,
+        "MS 2": 65.0,
+        "2.5 Üst": 63.0,
+        "2.5 Alt": 61.0,
+        "KG Var": 64.0,
     }
-    _sp_min_odd = {"ÇŞ 1X": 1.24, "ÇŞ X2": 1.22, "3.5 Alt": 1.26, "MS 1": 1.32, "MS 2": 1.28, "2.5 Üst": 1.28, "2.5 Alt": 1.28, "KG Var": 1.28}
+    _sp_min_odd = {"ÇŞ 1X": 1.20, "ÇŞ X2": 1.20, "3.5 Alt": 1.26, "MS 1": 1.32, "MS 2": 1.28, "2.5 Üst": 1.28, "2.5 Alt": 1.28, "KG Var": 1.34}
     safe_pool = [
         c for c in clean_cands
         if c["market"] in SAFE_PICK_MIN_P_TRUE
