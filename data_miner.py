@@ -54,7 +54,7 @@ _HEADERS = {
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 _MINER_LOCK = threading.Lock()
-_GNEWS_SEM = threading.Semaphore(3)
+_GNEWS_SEM = threading.Semaphore(2)
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 # (source_key, source_name, channel, sport, lang, kind, url, trust_weight)
@@ -438,10 +438,23 @@ def _fetch_rss_or_atom(url: str, timeout: int = 6) -> list:
     req = urllib.request.Request(url, headers=_HEADERS)
     raw = ""
     if "news.google.com" in url:
-        with _GNEWS_SEM:
-            time.sleep(0.20)
-            with _OPENER.open(req, timeout=timeout) as r:
-                raw = r.read(1600000).decode("utf-8", errors="ignore")
+        # v42.0: Google News 429 Too Many Requests önleme (Semaphore=2 + 0.45s aralık + 1 kez 1.5s retry!)
+        last_err = None
+        for attempt in range(2):
+            try:
+                with _GNEWS_SEM:
+                    time.sleep(0.45 if attempt == 0 else 1.5)
+                    with _OPENER.open(req, timeout=timeout) as r:
+                        raw = r.read(1600000).decode("utf-8", errors="ignore")
+                last_err = None
+                break
+            except urllib.error.HTTPError as he:
+                last_err = he
+                if he.code in (429, 502, 503, 504) and attempt == 0:
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
     else:
         # v41.0: YouTube Atom (HTTP 503/429 anlık hız sınırı) için 1 kez kısa beklemeli yeniden deneme
         last_err = None
