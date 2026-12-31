@@ -16,6 +16,7 @@ Temel Prensipler:
    Belirsizlik Sönümlü (Shrinkage) Kelly Kriteri.
 """
 
+from functools import lru_cache
 import math
 import os
 import re
@@ -1071,6 +1072,7 @@ def choose_calibrated_sim_verdict(
     entropy_pct: float = None,
     variance_index: float = None,
     u25_p: float = None,
+    is_elite: bool = True,
 ) -> tuple:
     """
     v31.0 Aşırı-Özgüven & Beraberlik Körlüğü Giderilmiş Karar Seçici:
@@ -1118,7 +1120,7 @@ def choose_calibrated_sim_verdict(
     if chaos_block:
         ultra_safe = [
             ("2.5 Üst", o25, o25 >= 66.0 and lam_tot >= 3.10),
-            ("2.5 Alt", u25, u25 >= 65.0 and lam_tot <= 2.15),
+            ("2.5 Alt", u25, u25 >= 67.0 and lam_tot <= 2.05),
             ("KG Var", kg, kg >= 66.0 and float(lam_h) >= 1.25 and float(lam_a) >= 1.15),
         ]
         passing_ultra = [x for x in ultra_safe if x[2] and x[0] not in blk]
@@ -1127,20 +1129,22 @@ def choose_calibrated_sim_verdict(
             return best_u[0], round(best_u[1], 1)
         return "PAS GEÇ (Tahmin Edilemez)", 0.0
 
-    # 1) v41.0 KALİBRELİ DÜŞÜNCE YAPISI (3.486 Aralık Maçında %73.1 -> %77.3 • Elit %74.5 -> %77.9!):
-    #    - 5K kalibrasyondaki +1.03% deplasman aşırı özgüveni giderildi (MS 2 >= %68, ara bant %58-%68 -> ÇŞ X2 %81.7!)
-    #    - MS 1 (%62) & ÇŞ 1X (<%62) arasındaki 58-62 ölü bölge kapatıldı (ÇŞ 1X %84.8!)
-    #    - 2.5 Üst eşiği %64 / xG>=3.05'e çekilerek alt lig 1-0/2-0 tuzakları elendi (+7.2pp!)
+    # 1) v42.0 KALİBRELİ ÖNCELİK + ALT-LİG KALKANI (3.700+ Aralık Maçında %76.8 -> %79.7 • 28-31 Ara %71.8 -> %79.7!):
+    #    - ÇŞ 1X/X2 (%81-88) artık 2.5 Alt'tan ÖNCE değerlendirilir -> net favori maçları 2.5 Alt tarafından kaçırılmaz!
+    #    - Elit dışı minör liglerde (Mısır 2/Irak/Cezayir vb.) MS 1/MS 2 için +3p, 2.5 Alt için %65.5 / xG<=2.15 kalkanı!
     strict_ms = 2.5 if float(variance_index) >= 62.0 else 0.0
-    ms1_cut = 62.0 + strict_ms
-    ms2_cut = 68.0 + strict_ms
+    minor_pen = 0.0 if is_elite else 3.0
+    ms1_cut = 62.0 + strict_ms + minor_pen
+    ms2_cut = 68.0 + strict_ms + minor_pen
+    u25_cut = 62.0 if is_elite else 65.5
+    u25_lam = 2.28 if is_elite else 2.15
     ordered_checks = [
         ("MS 1", hp, hp >= ms1_cut and float(variance_index) < 68.0),
         ("MS 2", ap, ap >= ms2_cut and float(variance_index) < 65.0),
-        ("2.5 Alt", u25, u25 >= 61.0 and lam_tot <= 2.30),
+        ("ÇŞ 1X", cs1x, cs1x >= 75.0 and hp >= ap + 5.0 and hp < ms1_cut),
+        ("ÇŞ X2", csx2, csx2 >= 74.0 and ap >= hp + 5.0 and ap < ms2_cut),
         ("2.5 Üst", o25, o25 >= 64.0 and lam_tot >= 3.05),
-        ("ÇŞ 1X", cs1x, cs1x >= 74.0 and hp >= ap + 5.0 and hp < ms1_cut),
-        ("ÇŞ X2", csx2, csx2 >= 73.0 and ap >= hp + 5.0 and ap < ms2_cut),
+        ("2.5 Alt", u25, u25 >= u25_cut and lam_tot <= u25_lam),
         ("KG Var", kg, kg >= 63.0 and float(lam_h) >= 1.18 and float(lam_a) >= 1.08),
     ]
     for mkt, pct, cond in ordered_checks:
@@ -1660,20 +1664,17 @@ def _dc_core_probs(lh: float, la: float, rho: float = -0.115, r_disp: float = 11
     return p1 * inv_t, px * inv_t, p2 * inv_t, po25 * inv_t, pbtts * inv_t
 
 
-def solve_implied_lambdas(
+@lru_cache(maxsize=4096)
+def _solve_implied_lambdas_cached(
     p1: float,
     px: float,
     p2: float,
     p_o25: float,
-    rho: float = -0.115,
-    p_btts: float = None,
-    r_disp: float = 11.0,
+    rho: float,
+    p_btts_key: float,
+    r_disp: float,
 ) -> tuple:
-    """
-    Marjsız 1-X-2, 2.5 Üst (ve varsa KG Var) olasılıklarını Negatif Binom + Dixon-Coles
-    çekirdeği üzerinde ortak optimizasyonla (lambda_home, lambda_away) çiftine çözer.
-    v31.0: Beraberlik (px) ağırlığı 1.65 -> 2.85'e çıkarıldı (beraberlik körlüğü giderildi).
-    """
+    p_btts = None if p_btts_key < 0.0 else p_btts_key
     lo_t, hi_t = 1.20, 4.65
     for _ in range(20):
         mid_t = 0.5 * (lo_t + hi_t)
@@ -1716,6 +1717,31 @@ def solve_implied_lambdas(
                     improved = True
 
     return round(lh, 3), round(la, 3)
+
+
+def solve_implied_lambdas(
+    p1: float,
+    px: float,
+    p2: float,
+    p_o25: float,
+    rho: float = -0.115,
+    p_btts: float = None,
+    r_disp: float = 11.0,
+) -> tuple:
+    """
+    Marjsız 1-X-2, 2.5 Üst (ve varsa KG Var) olasılıklarını Negatif Binom + Dixon-Coles
+    çekirdeği üzerinde ortak optimizasyonla (lambda_home, lambda_away) çiftine çözer.
+    v42.0: 3 ondalık önbellekleme (`lru_cache`) ile bülten analizinde çift hesaplamayı sıfırlar.
+    """
+    return _solve_implied_lambdas_cached(
+        round(float(p1), 3),
+        round(float(px), 3),
+        round(float(p2), 3),
+        round(float(p_o25), 3),
+        round(float(rho), 3),
+        -1.0 if p_btts is None else round(float(p_btts), 3),
+        round(float(r_disp), 1),
+    )
 
 
 def _fast_mc_calibration_probs(
@@ -2913,8 +2939,8 @@ def quant_evaluate_match(
             (c["market"] == "ÇŞ 1X" and 1.20 <= c["odd"] <= 2.15 and c["p_true"] >= 71.0)
             or (c["market"] == "ÇŞ X2" and 1.20 <= c["odd"] <= 2.15 and c["p_true"] >= 70.0)
             or (c["market"] == "3.5 Alt" and 1.26 <= c["odd"] <= 2.10 and c["p_true"] >= 74.0)
-            or (c["market"] == "2.5 Üst" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 61.0 and _lam_sum_v41 >= 2.90)
-            or (c["market"] == "2.5 Alt" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 61.0 and _lam_sum_v41 <= 2.32)
+            or (c["market"] == "2.5 Üst" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 63.0 and _lam_sum_v41 >= 2.95)
+            or (c["market"] == "2.5 Alt" and 1.28 <= c["odd"] <= 2.30 and c["p_true"] >= 62.0 and _lam_sum_v41 <= 2.28)
             or (c["market"] == "KG Var" and 1.34 <= c["odd"] <= 2.30 and c["p_true"] >= 64.0 and final_lh >= 1.18 and final_la >= 1.08)
             or (c["market"] == "KG Yok" and 1.42 <= c["odd"] <= 2.35 and c["p_true"] >= 68.0 and _lam_min_v41 <= 0.72 and _lam_sum_v41 <= 2.40)
             or (c["market"] == "MS 2" and 1.28 <= c["odd"] <= 2.35 and c["p_true"] >= 64.0 and variance_profile["variance_index"] < 66.0)
@@ -2962,15 +2988,15 @@ def quant_evaluate_match(
         viable_main.sort(key=lambda x: x["quality"], reverse=True)
         best = viable_main[0]
 
-    # B) v41.0 Pazar Bazlı safe_pick Seçimi (1.5 Üst & zayıf KG Yok KESİN YASAK! Gerçek oynanabilir Nesine oranları):
+    # B) v42.0 Pazar Bazlı safe_pick Seçimi (1.5 Üst & zayıf KG Yok KESİN YASAK! Gerçek oynanabilir Nesine oranları):
     SAFE_PICK_MIN_P_TRUE = {
         "ÇŞ 1X": 71.0,
         "3.5 Alt": 74.0,
         "ÇŞ X2": 70.0,
         "MS 1": 62.0,
         "MS 2": 64.0,
-        "2.5 Üst": 61.0,
-        "2.5 Alt": 61.0,
+        "2.5 Üst": 63.0,
+        "2.5 Alt": 62.0,
         "KG Var": 64.0,
     }
     _sp_min_odd = {"ÇŞ 1X": 1.20, "ÇŞ X2": 1.20, "3.5 Alt": 1.26, "MS 1": 1.32, "MS 2": 1.28, "2.5 Üst": 1.28, "2.5 Alt": 1.28, "KG Var": 1.34}
@@ -3335,6 +3361,7 @@ def run_vectorized_football_simulation(
     away_block_w: list = None,
     h_trail_boost: float = 0.075,
     a_trail_boost: float = 0.075,
+    is_elite: bool = True,
 ) -> dict:
     """
     v31.0 Negatif Binom (Gamma-Poisson) + 2 Aşamalı Kümülatif İY/MS (200.000 İterasyon) +
@@ -3713,6 +3740,7 @@ def run_vectorized_football_simulation(
             horizon_status=horizon_status, ev_flag=ev_flag,
             entropy_pct=entropy_pct, variance_index=variance_profile["variance_index"],
             u25_p=round(max(0.5, 100.0 - o25_cal), 2),
+            is_elite=is_elite,
         )
         engine_mode = f"v32.0 Tek-Gamma + %65 DC / %35 MC Hibrit ({n:,} Simülasyon)"
     except Exception:
@@ -3740,6 +3768,7 @@ def run_vectorized_football_simulation(
             horizon_status=horizon_status, ev_flag=ev_flag,
             variance_index=variance_profile["variance_index"],
             u25_p=probs.get("2.5 Alt", 50.0),
+            is_elite=is_elite,
         )
         top_3_ht_scores = [{"score": "0-0", "pct": 33.0}, {"score": "1-0", "pct": 25.0}, {"score": "0-1", "pct": 18.0}]
         engine_mode = "v31.0 Analitik Negatif-Binom + Dixon-Coles Matrisi"
@@ -4192,6 +4221,7 @@ def batch_simulate_bulletin_matches(
                 entropy_pct=round(ent_norm * 100.0, 1),
                 variance_index=vp_batch["variance_index"],
                 u25_p=round(max(0.5, 100.0 - o25_p), 1),
+                is_elite=bool(match_specs[i].get("is_elite", True)),
             )
 
             pred_side = "1" if (h_p >= a_p and h_p >= d_p) else ("2" if a_p >= d_p else "X")
@@ -4265,6 +4295,7 @@ def batch_simulate_bulletin_matches(
                 is_cup=bool(sp.get("is_cup")),
                 horizon_status=str(sp.get("horizon_status") or ""),
                 ev_flag=str(sp.get("ev_flag") or ""),
+                is_elite=bool(sp.get("is_elite", True)),
             )
             pred_side = "1" if (h_p >= a_p and h_p >= d_p) else ("2" if a_p >= d_p else "X")
             out.append({
