@@ -439,17 +439,31 @@ def generate_basketball_coupons(save_logs: bool = True) -> dict:
         bp = m.get("best_pick")
         if not bp:
             continue
-        # v40.0 Gerçek Basketbol Otopsi Dersi (13/23 @1.30 = -%26 ROI):
-        # @1.28-@1.35 düşük oranlı favoriler tek sürprizde 3 kazancı siler; yalnızca pozitif piyasa üstünlüklü
-        # (edge_pp >= +1.5) ve dengeli oranlı (1.45-2.25) form onaylı seçimler alınır!
-        if m.get("has_form") and bp["p_true"] >= 62.0 and bp["edge_pp"] >= 1.5 and 1.45 <= bp["odd"] <= 2.25:
+        # v42.0 Kalibreli Basketbol Değer Kapısı (Nesine ~%15 basketbol marjına uygun):
+        # 1) Değer Bandı (1.42-2.25): Form onaylı + p_true >= %56.5 + gerçek piyasa üstünlüğü edge >= +1.8p
+        # 2) Güçlü Favori Bandı (1.34-1.44): Form onaylı + p_true >= %64.0 + edge >= +2.0p (eski 1.28-1.32 tuzağı hâlâ yasak!)
+        od = float(bp.get("odd") or 0.0)
+        pt = float(bp.get("p_true") or 0.0)
+        eg = float(bp.get("edge_pp") or 0.0)
+        if m.get("has_form") and (
+            (1.42 <= od <= 2.25 and pt >= 56.5 and eg >= 1.8)
+            or (1.34 <= od < 1.42 and pt >= 64.0 and eg >= 2.0)
+        ):
             eligible.append(m)
     if len(eligible) < 2:
         for m in (bul.get("matches") or []):
             if m in eligible:
                 continue
             bp = m.get("best_pick")
-            if bp and bp["p_true"] >= 66.0 and bp["edge_pp"] >= 0.5 and 1.42 <= bp["odd"] <= 2.15 and m.get("market_count", 0) >= 60:
+            if not bp:
+                continue
+            od = float(bp.get("odd") or 0.0)
+            pt = float(bp.get("p_true") or 0.0)
+            eg = float(bp.get("edge_pp") or 0.0)
+            if (
+                (1.40 <= od <= 2.20 and pt >= 58.0 and eg >= 1.2 and m.get("market_count", 0) >= 45)
+                or (1.34 <= od < 1.40 and pt >= 66.0 and eg >= 1.5 and m.get("market_count", 0) >= 60)
+            ):
                 eligible.append(m)
 
     coupons = []
