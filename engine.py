@@ -13,7 +13,7 @@ import subprocess
 import unicodedata
 import urllib.request
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _cf_wait
 from database import (
     get_conn, recalc_stats, export_obsidian_report,
     DEFAULT_ELITE_LEAGUES, REEF_VERSION, DB_PATH
@@ -124,6 +124,7 @@ _BULLETIN_CACHE = {
     "raw_matches": []
 }
 _BULLETIN_FETCH_LOCK = threading.Lock()
+_BULLETIN_BG_REFRESH_LOCK = threading.Lock()
 _LAST_AUTO_CAPTURE_TS = 0.0
 _AUTO_CYCLE_LOCK = threading.Lock()
 PLAYBOOK04_DISCLAIMER = "Sonuçlar istatistiksel simülasyondur, tahmin veya garanti değildir."
@@ -1026,6 +1027,7 @@ def bulk_capture_all_bulletin_simulations(analyzed_matches, runs_per_match=20000
             "h_trail_boost": float(f10_cur.get("h_trail_boost") or 0.075),
             "a_trail_boost": float(f10_cur.get("a_trail_boost") or 0.075),
             "is_cup": is_c_b,
+            "is_elite": bool(m.get("is_elite")),
             "blocked_markets": blk_mkts,
             "horizon_status": str(pb04.get("horizon_consensus") or ""),
             "ev_flag": str(pb04.get("ev_flag") or ""),
@@ -1767,8 +1769,22 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
     source = "NESINE_CANLI_BULTEN_TAMAMI"
     now_ts = time.time()
 
-    # 90 sn içinde analiz edilmiş tam bülten önbelleği varsa anında filtrele (25s -> <0.02s!)
-    if not force_refresh and _BULLETIN_CACHE.get("analyzed_all") and (now_ts - _BULLETIN_CACHE.get("analyzed_ts", 0) < 90):
+    # v42.0 Anında Yanıt + Stale-While-Revalidate (SWR) Önbelleği (77.5s bekleme -> <0.02s anında yanıt!):
+    # 300 sn taze; 300-2400 sn arası anında mevcut bülten döner ve tek arka plan iş parçacığı sessizce yeniler.
+    _an_age = now_ts - float(_BULLETIN_CACHE.get("analyzed_ts") or 0.0)
+    if not force_refresh and _BULLETIN_CACHE.get("analyzed_all") and _an_age < 2400:
+        if _an_age >= 300 and _BULLETIN_BG_REFRESH_LOCK.acquire(blocking=False):
+            def _bg_ref_bul():
+                try:
+                    fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=True, skip_auto_capture=True)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        _BULLETIN_BG_REFRESH_LOCK.release()
+                    except Exception:
+                        pass
+            threading.Thread(target=_bg_ref_bul, daemon=True, name="BulletinSWRRefresh").start()
         cached_all = _BULLETIN_CACHE["analyzed_all"]
         cached_sim_map = _BULLETIN_CACHE.get("sim_map") or {}
         if cached_sim_map:
@@ -1788,12 +1804,12 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
             "matches": filtered
         }
 
-    if not force_refresh and _BULLETIN_CACHE["raw_matches"] and (now_ts - _BULLETIN_CACHE["timestamp"] < 90):
+    if not force_refresh and _BULLETIN_CACHE["raw_matches"] and (now_ts - _BULLETIN_CACHE["timestamp"] < 240):
         raw_matches = _BULLETIN_CACHE["raw_matches"]
     else:
         with _BULLETIN_FETCH_LOCK:
             now_lock_ts = time.time()
-            if not force_refresh and _BULLETIN_CACHE["raw_matches"] and (now_lock_ts - _BULLETIN_CACHE["timestamp"] < 90):
+            if not force_refresh and _BULLETIN_CACHE["raw_matches"] and (now_lock_ts - _BULLETIN_CACHE["timestamp"] < 240):
                 raw_matches = _BULLETIN_CACHE["raw_matches"]
             else:
                 raw_matches = []
@@ -1832,8 +1848,11 @@ def fetch_nesine_bulletin(include_veto=True, elite_only=False, force_refresh=Fal
     pop_map = fetch_nesine_popular_events()
     missing_sr = [m["brid"] for m in top_candidates if _cache_get(f"sr_match_v2_{m['brid']}") is None]
     if missing_sr:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            list(ex.map(fetch_sportradar_match_bundle, missing_sr))
+        # v42.0: 6 sn sert duvar-saati tavanı (kullanıcıyı 20+ sn bekletmez; bitenler önbelleğe yazılır)
+        ex_sr = ThreadPoolExecutor(max_workers=8)
+        futs_sr = [ex_sr.submit(fetch_sportradar_match_bundle, b_sr) for b_sr in missing_sr[:16]]
+        _cf_wait(futs_sr, timeout=6.0)
+        ex_sr.shutdown(wait=False, cancel_futures=True)
 
     # Canlı oran anlık görüntülerini senkronize et ve %4+ oran düşüşlerini (Smart Money) tespit et
     try:
@@ -3525,8 +3544,8 @@ def generate_5_coupons(save_to_db=True, randomize=False, date_scope="ALL", inclu
         "ÇŞ X2": 70.0,
         "MS 1": 62.0,
         "MS 2": 64.0,
-        "2.5 Üst": 61.0,
-        "2.5 Alt": 61.0,
+        "2.5 Üst": 63.0,
+        "2.5 Alt": 62.0,
         "KG Var": 64.0,
     }
     SAFE_PRIORITY_MARKETS = tuple(SAFE_PICK_MIN_P_TRUE.keys())
@@ -5924,6 +5943,7 @@ def simulate_match_engine(payload):
         entropy_pct=float(sim_mc.get("entropy_pct") or 75.0),
         variance_index=float(vp_sim.get("variance_index") or 55.0),
         u25_p=float(sim_mc.get("under25_pct") or max(0.5, 100.0 - mc_over25_pct)),
+        is_elite=bool((qs_sim or {}).get("coupon_eligible")),
     )
     best_val_sim = (sim_mc.get("market_highlights") or {}).get("best_value")
     if str(cal_v_mkt).startswith("PAS GEÇ"):
