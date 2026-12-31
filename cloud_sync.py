@@ -263,6 +263,30 @@ def export_cloud_brain_bundle(out_gz_path: str, status_json_path: str = None) ->
     except Exception:
         pass
 
+    # v42.0 F14 match_watch_reports (son 600 maç izleme raporu -> PC & Android 7/24 buluttan senkron!)
+    try:
+        mw_cols = [r[1] for r in c.execute("PRAGMA table_info(match_watch_reports)").fetchall() if r[1] != "id"]
+        mw_rows = [
+            list(r)
+            for r in c.execute(f"SELECT {', '.join(mw_cols)} FROM match_watch_reports ORDER BY match_date DESC, id DESC LIMIT 600").fetchall()
+        ]
+        tables_data["match_watch_reports"] = {"cols": mw_cols, "rows": list(reversed(mw_rows))}
+        row_counts["match_watch_reports"] = len(mw_rows)
+    except Exception:
+        pass
+
+    # v42.0 F13 mined_knowledge_corpus (son 600 yüksek kaliteli belge -> PC & Android FTS5 Veri Ağı güncel!)
+    try:
+        mc_cols = [r[1] for r in c.execute("PRAGMA table_info(mined_knowledge_corpus)").fetchall() if r[1] != "id"]
+        mc_rows = [
+            list(r)
+            for r in c.execute(f"SELECT {', '.join(mc_cols)} FROM mined_knowledge_corpus ORDER BY id DESC LIMIT 600").fetchall()
+        ]
+        tables_data["mined_knowledge_corpus"] = {"cols": mc_cols, "rows": list(reversed(mc_rows))}
+        row_counts["mined_knowledge_corpus"] = len(mc_rows)
+    except Exception:
+        pass
+
     # Özet dashboard & öğrenme metriklerini oku (v41.0: PAS GEÇ oynanan paydadan çıkarılır -> PC Dashboard ile %100 birebir!)
     ver_tot = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED'").fetchone() or [0])[0] or 0)
     ver_played = int((c.execute("SELECT COUNT(*) FROM simulation_logs WHERE status='VERIFIED' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEÇ%' AND UPPER(COALESCE(sim_verdict,'')) NOT LIKE '%PAS GEC%'").fetchone() or [0])[0] or 0)
@@ -692,6 +716,52 @@ def _import_cloud_brain_bundle_locked(conn, close_after, tables, payload, schema
                     to_ins_wi,
                 )
             merged_counts["web_intel_signals"] = len(to_ins_wi)
+
+    # v42.0 F14 match_watch_reports (bulutta izlenen güncel futbol + basketbol raporları)
+    if tables.get("match_watch_reports") and tables["match_watch_reports"].get("rows"):
+        try:
+            mws = tables["match_watch_reports"]
+            local_cols = {r[1] for r in c.execute("PRAGMA table_info(match_watch_reports)").fetchall()}
+            keep_idx = [i for i, col in enumerate(mws["cols"]) if col in local_cols and col != "id"]
+            use_cols = [mws["cols"][i] for i in keep_idx]
+            if use_cols:
+                ph = ",".join("?" for _ in use_cols)
+                rows = [[row[i] for i in keep_idx] for row in mws["rows"]]
+                c.executemany(
+                    f"INSERT OR IGNORE INTO match_watch_reports ({', '.join(use_cols)}) VALUES ({ph})",
+                    rows,
+                )
+                merged_counts["match_watch_reports"] = len(rows)
+        except Exception:
+            pass
+
+    # v42.0 F13 mined_knowledge_corpus (bulut veri madenciliği belgeleri)
+    _mc_added = False
+    if tables.get("mined_knowledge_corpus") and tables["mined_knowledge_corpus"].get("rows"):
+        try:
+            mcs = tables["mined_knowledge_corpus"]
+            local_cols = {r[1] for r in c.execute("PRAGMA table_info(mined_knowledge_corpus)").fetchall()}
+            keep_idx = [i for i, col in enumerate(mcs["cols"]) if col in local_cols and col != "id"]
+            use_cols = [mcs["cols"][i] for i in keep_idx]
+            if use_cols:
+                before_mc = int((c.execute("SELECT COUNT(*) FROM mined_knowledge_corpus").fetchone() or [0])[0] or 0)
+                ph = ",".join("?" for _ in use_cols)
+                rows = [[row[i] for i in keep_idx] for row in mcs["rows"]]
+                c.executemany(
+                    f"INSERT OR IGNORE INTO mined_knowledge_corpus ({', '.join(use_cols)}) VALUES ({ph})",
+                    rows,
+                )
+                after_mc = int((c.execute("SELECT COUNT(*) FROM mined_knowledge_corpus").fetchone() or [0])[0] or 0)
+                merged_counts["mined_knowledge_corpus"] = max(0, after_mc - before_mc)
+                _mc_added = (after_mc > before_mc)
+        except Exception:
+            pass
+    if _mc_added:
+        try:
+            from data_miner import rebuild_mined_fts_index
+            rebuild_mined_fts_index(conn)
+        except Exception:
+            pass
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     c.execute(
